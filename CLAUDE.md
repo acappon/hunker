@@ -23,7 +23,9 @@
   - **The Pi currently runs off a tether** (wall-wart power plus Ethernet), because the onboard 12→5 V converter is damaged.
     - History (before Claude): a voltage transient damaged that converter and put about 37 V on the Orange Pi's predecessor, destroying it.
     - **Planned (user, 2026-11-25, a day or two):** replace the converter and add a **TVS diode at its input**. Then the robot can run without the power tether, leaving only Ethernet.
-    - **2026-11-27:** converter repaired, output measured at **5.09 V**, sealed in the box with the IMU and LEDs. It is **not yet wired to the Pi** (planned 2026-11-28). After the first onboard boot, check `journalctl -k` for undervoltage or brownout warnings, at rest and with the motors running.
+    - **2026-11-27:** converter repaired, output measured at **5.09 V**, sealed in the box with the IMU and LEDs.
+    - **2026-11-29: the Pi runs on onboard battery power.** It boots fine, and the kernel log has no undervoltage or brownout messages (motors idle so far). **To do:** check again after the first runs with the motors loaded.
+    - **2026-11-29: the IMU and light wires now go through a 26-pin header connector** on the Pi's GPIO header, replacing the loose single jumpers that kept coming off. Same pins (IMU 1/3/5/7/9, lights 14/16/18). After rewiring, the IMU reads 89.3° on the kickstand, as before.
     - With two tethers plus the robot plus the controller, ground testing needs two people or onboard power.
 - **IMU:** BNO085, read on the Pi.
 - **Field link: Ethernet tether, no WiFi (user's decision, 2026-11-15).**
