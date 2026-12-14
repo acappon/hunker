@@ -11,3 +11,4 @@ __pycache__/
 *.tmp.*
 sw/hunker/tools/led_test
 boot/rkspi_loader-sdfirst.img
+.ros_env_cache

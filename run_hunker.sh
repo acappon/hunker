@@ -27,11 +27,30 @@ main() {
     uptime_s() { cut -d' ' -f1 /proc/uptime; }
     echo "run_hunker: start at uptime $(uptime_s) s"
 
-    source /opt/ros/jazzy/setup.bash
-    source /home/viking/hunker/sw/ros_ws/install/setup.bash
-    source /home/viking/hunker/sw/hunker/install/setup.bash
-
-    echo "run_hunker: ROS environment ready at uptime $(uptime_s) s"
+    # Sourcing the three setup scripts took 4.6 s at a cold boot (2026-12-13). They always
+    # produce the same variables, so the result is cached: only the variables they add or
+    # change, as "declare -gx" lines (-g: global, since this runs inside main()). The cache
+    # is rebuilt whenever a setup script is newer than it; colcon rewrites install/setup.bash
+    # on every build, and an apt update of ROS rewrites /opt/ros/jazzy/setup.bash.
+    local ros_setups=(/opt/ros/jazzy/setup.bash
+                      /home/viking/hunker/sw/ros_ws/install/setup.bash
+                      /home/viking/hunker/sw/hunker/install/setup.bash)
+    local env_cache=/home/viking/hunker/.ros_env_cache
+    local cache_ok=1 f
+    [ -s "$env_cache" ] || cache_ok=0
+    for f in "${ros_setups[@]}"; do [ "$f" -nt "$env_cache" ] && cache_ok=0; done
+    if [ $cache_ok -eq 1 ]; then
+        source "$env_cache"
+        echo "run_hunker: ROS environment ready (cached) at uptime $(uptime_s) s"
+    else
+        local before
+        before=$(export -p)
+        for f in "${ros_setups[@]}"; do source "$f"; done
+        comm -13 <(sort <<<"$before") <(export -p | sort) \
+            | sed 's/^declare -x /declare -gx /' > "$env_cache.tmp" \
+            && mv "$env_cache.tmp" "$env_cache"
+        echo "run_hunker: ROS environment ready (sourced, cache rebuilt) at uptime $(uptime_s) s"
+    fi
 
     export RCUTILS_COLORIZED_OUTPUT=0
     export RCUTILS_LOGGING_BUFFERED_STREAM=0   # one journal line per message, no batching
