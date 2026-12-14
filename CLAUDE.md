@@ -223,7 +223,10 @@ To check it: `ip -details link show can0 | grep -E "state|bitrate"`. You should 
     - **Startup overruns:** on the cached-env boot the control thread's first cycles overran once by 173 ms (first execution of the control code paged in from the SD card while boot was still loading it) and twice by 5–6 ms of wake-up delay, all within 3 s of start, before the controller had connected. Clean afterwards (worst cycle ~0.3 ms). The kernel is `PREEMPT_VOLUNTARY` (not RT), so ms-scale delays under heavy I/O are possible.
     - **Fixed 2026-12-13: RobotNode calls `mlockall(MCL_CURRENT|MCL_FUTURE)` first thing in `main()`**, with `LimitMEMLOCK=infinity` in hunker.service (installed). It logs "Memory locked in RAM (mlockall)" or a WARNING if the limit is missing. RSS ~200 MB of 16 GB (mostly locked thread stacks). Next cold boot: worst cycle work 0.17 ms from the very first cycle (was 173 ms); start-up unchanged (user counted 25 s).
     - **Remaining:** one 8.5 ms wake-up delay at boot, exactly when the controller connected and xpadneo set it up (kernel work; non-RT kernel). It happens before arming is possible; a mid-session reconnect could do it again, but a reconnect means the link probe has already disabled the robot. One late 5 ms cycle is harmless (SPARK heartbeat timeout is 100 ms). If it ever matters: `isolcpus`/`nohz_full` for one A76 core, or a PREEMPT_RT kernel.
-    - Not tried yet: booting without the initramfs (MMC and ext4 are built into the kernel; needs `root=PARTUUID=`), worth about 3–4 s.
+    - **Planned, not done (user OK'd the idea 2026-12-13, after a fresh SD image): boot without the initramfs**, about 3–3.5 s.
+      - Last boot: Linux 11.7 s → initramfs unpacked 13.3 s → /init 14.2 s → SD found 14.4 s → **root mounted 16.9 s** (2.5 s inside the initramfs). MMC (`CONFIG_MMC_DW_ROCKCHIP`, `CONFIG_MMC_SDHCI_OF_DWCMSHC`) and ext4 are built in (`=y`).
+      - Plan: in `/etc/u-boot-menu/conf.d/hunker.conf` set `U_BOOT_INITRD="none"` (u-boot-update omits the `initrd` line when `/boot/none*` doesn't exist) and the root as `root=PARTUUID=f54cf494-74ab-43ad-b218-528ab53b5f3c` (`root=UUID=` needs an initramfs); change `rw` → `ro` in `/etc/kernel/cmdline` so `systemd-fsck-root` checks it, then fstab remounts rw. Save a copy of `/boot/extlinux/extlinux.conf` first; `sudo u-boot-update`; power cycle.
+      - Failure looks like "lights stay on, no network". Recovery: SD card in the laptop, restore the saved `extlinux.conf` (or add the `initrd` line back).
 - Blockers found 2026-11-11, still unresolved:
   - **IMU working, 2026-11-14:**
     - The BNO085 is at 0x4A on `/dev/i2c-5` (I2C5-M3).
@@ -353,7 +356,7 @@ To check it: `ip -details link show can0 | grep -E "state|bitrate"`. You should 
 
 ## Rules for Claude
 - Ask before using `sudo`.
-- **Next session:** first ground balancing attempt (kP 0.8, kD 0.05, duty cap 0.10), untethered; onboard power and run logging are ready. Then add a wheel-speed term to stop drift.
+- **Next session:** first ground balancing attempt (kP 0.8, kD 0.05, duty cap 0.10), untethered; onboard power, start at boot (~25 s), the 200 Hz RT control thread and run logging are ready. Then add a wheel-speed term to stop drift. Optional: initramfs removal (see "Running the robot software"), once the user has a fresh SD image (planned the evening of 2026-12-13).
 - **Run logging (built and verified 2026-12-13, `src/RunLogger.{h,cpp}`):** the user asked (2026-11-25) for tests started from the controller with no tether, recorded on the Pi.
   - **No new button: every armed period is a run.** B starts a file, and it closes 1 s after X, a link loss or an e-stop (so a fall after a cutoff is captured). Re-arming within that 1 s continues the same file.
   - `~/hunker_logs/run_YYYYMMDD_HHMMSS.csv`, one row per 5 ms control cycle: state, enabled/drive, IMU and link age, tilt and rate, error and rate, P/D terms, balance output, commanded and applied duty, wheel speeds, encoder positions, current, bus voltage, motor temp, Status 1 faults/warnings, Status 0 ages, loop dt, plus an `event` column with the log messages of that cycle. `#` header lines give build (git hash) and gains/limits.
