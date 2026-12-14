@@ -22,8 +22,14 @@ include_directories(${sensor_msgs_INCLUDE_DIRS})
 
 # Find the lgpio library
 find_package(lgpio REQUIRED)
-add_executable(RobotNode src/main.cpp src/RobotNode.cpp src/FaultIndicator.cpp src/MyGpio.cpp src/BalanceDrive.cpp src/Robot.cpp src/SparkMaxCan.cpp src/ControllerLinkProbe.cpp)
+add_executable(RobotNode src/main.cpp src/RobotNode.cpp src/FaultIndicator.cpp src/MyGpio.cpp src/BalanceDrive.cpp src/Robot.cpp src/SparkMaxCan.cpp src/ControllerLinkProbe.cpp src/RunLogger.cpp)
 ament_target_dependencies(RobotNode rclcpp std_msgs sensor_msgs)
+
+# Build id written at the top of each run log (git hash, "+dirty" if uncommitted changes).
+execute_process(COMMAND git describe --always --dirty=+dirty
+                WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+                OUTPUT_VARIABLE HUNKER_GIT_REV OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+target_compile_definitions(RobotNode PRIVATE HUNKER_GIT_REV="${HUNKER_GIT_REV}")
 
 # Link against the lgpio library
 target_include_directories(RobotNode PRIVATE ${LGPIO_INCLUDE_DIRS})

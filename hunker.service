@@ -6,11 +6,18 @@
 # Control: sta.sh / stop.sh / live_log.sh in /home/viking/hunker
 #
 # The motors stay disabled after start-up until the robot is enabled from the controller (B).
+# Every enabled period is recorded to ~/hunker_logs/run_<date>_<time>.csv (see RunLogger.h).
+# Remove:  sudo systemctl disable --now hunker.service && sudo rm /etc/systemd/system/hunker.service
 
 [Unit]
 Description=Hunker robot (joy + BNO085 IMU + RobotNode)
-Wants=network-online.target systemd-networkd.service
-After=network-online.target systemd-networkd.service
+# No network-online.target: the robot runs untethered, and with no Ethernet link the
+# wait-online services would hold start-up for up to 2 minutes. ROS works over loopback.
+# Wait for the USB CAN adapter (can0): RobotNode opens it once at start, and if it is missing
+# the SPARKs stay disabled until a restart. systemd-networkd sets its bitrate (80-can0.network).
+# Bluetooth is wanted for the controller.
+Wants=bluetooth.service systemd-networkd.service sys-subsystem-net-devices-can0.device
+After=bluetooth.service systemd-networkd.service sys-subsystem-net-devices-can0.device
 
 [Service]
 Type=simple

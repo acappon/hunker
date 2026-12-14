@@ -6,6 +6,8 @@
 #include <memory>
 
 #include "SparkMaxCan.h"
+#include "RunLogger.h"
+#include <string>
 
 class BalanceDrive
 {
@@ -36,6 +38,12 @@ public:
     // missing, older than 100 ms, or not a number.
     bool getWheelSpeeds(double& left, double& right) const;
 
+    // Copies this cycle's controller and motor values into a run-log row. Call after periodic().
+    void fillTelemetry(RunLogger::Row& row) const;
+
+    // One line describing gains and limits, for the top of each run log.
+    static std::string describeConfig();
+
     // Balancing may only START within this much of the balance point (Y press).
     static constexpr double kStartWindow = 5.0 * M_PI / 180.0;    // rad
     // While balancing, a larger error than this stops balancing (duty 0, back to LANDING).
@@ -45,6 +53,8 @@ private:
     bool m_isEnabled = false;
     bool m_updatedThisCycle = false;
     double m_balanceOutput = 0.0;   // last balance term, for the log
+    double m_pTerm = 0.0, m_dTerm = 0.0;   // last PD terms (before clamping), for the run log
+    bool m_driving = false;               // last heartbeat enabled the SPARKs
 
     void logTilt();   // 10 lines/s, in every state
     double m_dutyL = 0.0;

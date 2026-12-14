@@ -124,7 +124,7 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
     if (!m_isEnabled)
     {
         m_dutyL = m_dutyR = 0.0;
-        m_balanceOutput = 0.0;
+        m_balanceOutput = m_pTerm = m_dTerm = 0.0;
         return;
     }
 
@@ -132,7 +132,9 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
     const bool tiltOk = getTiltError(tilt_error, tilt_rate);
 
     // --- PD correction, clamped ---
-    double balance_output = std::clamp(kP * tilt_error + kD * tilt_rate, -kMaxOutput, kMaxOutput);
+    m_pTerm = kP * tilt_error;
+    m_dTerm = kD * tilt_rate;
+    double balance_output = std::clamp(m_pTerm + m_dTerm, -kMaxOutput, kMaxOutput);
 
     // No fresh, valid IMU data, or tilted past the cutoff: never balance on it.
     // Robot::periodic() leaves BALANCING in both cases; this is a second line of defence.
@@ -239,7 +241,7 @@ void BalanceDrive::periodic()
     if (!m_updatedThisCycle)
     {
         m_dutyL = m_dutyR = 0.0;
-        m_balanceOutput = 0.0;
+        m_balanceOutput = m_pTerm = m_dTerm = 0.0;
     }
     m_updatedThisCycle = false;
 
@@ -247,6 +249,7 @@ void BalanceDrive::periodic()
 
     const bool alive = motorsAlive();
     const bool drive = m_isEnabled && alive;
+    m_driving = drive;
     if (m_isEnabled && !alive)
     {
         g_myRobotNode->writeLog("BalanceDrive: SPARK MAX status missing, motors held disabled");
@@ -257,4 +260,64 @@ void BalanceDrive::periodic()
     m_bus->sendHeartbeat(drive ? enableBits : 0);
     m_left->setDutyCycle(drive ? static_cast<float>(m_dutyL) : 0.0f);
     m_right->setDutyCycle(drive ? static_cast<float>(m_dutyR) : 0.0f);
+}
+
+std::string BalanceDrive::describeConfig()
+{
+    char buf[256];
+    std::snprintf(buf, sizeof buf,
+                  "kP=%.3f duty/rad, kD=%.3f duty/(rad/s), kBalanceAngle=%.4f rad (%.1f deg), "
+                  "kMaxOutput=%.3f, kDutyLimit=%.3f, kStartWindow=%.1f deg, kTiltCutoff=%.1f deg",
+                  kP, kD, kBalanceAngle, kBalanceAngle * kRadToDeg, kMaxOutput, kDutyLimit,
+                  kStartWindow * kRadToDeg, kTiltCutoff * kRadToDeg);
+    return buf;
+}
+
+void BalanceDrive::fillTelemetry(RunLogger::Row& r) const
+{
+    double tilt = 0.0, tiltRate = 0.0;
+    if (imuTilt(tilt, tiltRate))
+    {
+        r.tiltDeg = tilt * kRadToDeg;
+        r.tiltRateDps = tiltRate * kRadToDeg;
+    }
+    double err = 0.0, errRate = 0.0;
+    r.imuOk = getTiltError(err, errRate);
+    r.errDeg = err * kRadToDeg;
+    r.errRateDps = errRate * kRadToDeg;
+    r.imuAgeMs = g_myRobotNode->imuAgeSec() * 1000.0;
+
+    r.pTerm = m_pTerm;
+    r.dTerm = m_dTerm;
+    r.bal = m_balanceOutput;
+    r.dutyL = m_dutyL;
+    r.dutyR = m_dutyR;
+    r.drive = m_driving;
+
+    double vL = 0.0, vR = 0.0;
+    r.speedOk = getWheelSpeeds(vL, vR);
+    r.vL = vL;
+    r.vR = vR;
+
+    if (m_left && m_right)
+    {
+        const auto& s0L = m_left->status0();
+        const auto& s0R = m_right->status0();
+        r.applL = s0L.appliedOutput;
+        r.applR = s0R.appliedOutput;
+        r.curL = s0L.current;
+        r.curR = s0R.current;
+        r.busVL = s0L.busVoltage;
+        r.busVR = s0R.busVoltage;
+        r.tempL = s0L.motorTempC;
+        r.tempR = s0R.motorTempC;
+        r.s0AgeL = m_left->status0AgeMs();
+        r.s0AgeR = m_right->status0AgeMs();
+        r.faultsL = m_left->status1().activeFaults;
+        r.faultsR = m_right->status1().activeFaults;
+        r.warnL = m_left->status1().activeWarnings;
+        r.warnR = m_right->status1().activeWarnings;
+        r.posL = m_left->status2().positionRotations;
+        r.posR = m_right->status2().positionRotations;
+    }
 }

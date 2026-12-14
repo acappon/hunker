@@ -16,6 +16,7 @@ public:
     void writeLog(const std::string &msg) { writeLog("%s", msg.c_str()); }
     bool isRobotEnabled();
     bool isImuFresh(double maxAgeSec = 0.1);   // an /imu message arrived within maxAgeSec
+    double imuAgeSec();                        // time since the last /imu message
     void emergencyStop();
 
     typedef enum
@@ -60,6 +61,10 @@ public:
     // 100 ms with ~30 ms round trip, so normal age is <= ~0.15 s. See ControllerLinkProbe.h.
     static constexpr double kLinkStaleSec = 0.4;
     bool isControllerLinkOk() const { return m_linkProbe.secondsSinceLastReply() <= kLinkStaleSec; }
+    double controllerLinkAgeSec() const { return m_linkProbe.secondsSinceLastReply(); }
+
+    // Per-run CSV data log (~/hunker_logs). Declared before m_robot so it outlives it.
+    RunLogger m_runLogger;
 
     MyGpio m_myGpio;
     FaultIndicator m_faultIndicator;

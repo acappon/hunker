@@ -202,10 +202,12 @@ To check it: `ip -details link show can0 | grep -E "state|bitrate"`. You should 
   - `joy_node`, which publishes `/joy` (autorepeat 20 Hz)
   - the BNO085 driver
   - `RobotNode`
-- **Initial testing (user's choice, 2026-11-11):** Claude starts and stops the program for each test. The motors stay disabled until the controller's B button enables the robot.
-- **Later: start at power-up.** `/home/viking/hunker/hunker.service` is a systemd unit that runs `run_hunker.sh` as user `viking`.
-  - It is written but **not installed**. Install commands are in the file's header.
-  - `sta.sh`, `stop.sh` and `live_log.sh` already expect the name `hunker.service`.
+- **Initial testing (user's choice, 2026-11-11):** Claude started and stopped the program for each test. Superseded 2026-12-13 by the boot service below. The motors stay disabled until the controller's B button enables the robot.
+- **Starts at power-up since 2026-12-13.** `/home/viking/hunker/hunker.service` (installed and enabled) runs `run_hunker.sh` as user `viking`. Install/remove commands are in the file's header.
+  - **Claude no longer starts the program by hand for tests**: it is already running. Use `sta.sh`, `stop.sh`, `live_log.sh` (or `systemctl`/`journalctl -u hunker.service`). Stop the service before running a second copy by hand.
+  - It does **not** wait for `network-online.target` (with no cable the wait-online services would hold start-up for up to 2 min). It waits for Bluetooth, systemd-networkd and the `can0` device.
+  - **Verified untethered 2026-12-13:** Ethernet out, power cycle → lights go dark at about 30 s, B arms (lamp flashes), X disarms, run log written.
+  - Start-up time, measured from power-on: about 13.8 s boot ROM + U-Boot, 9.3 s Linux + systemd until the service starts, **7.2 s for `ros2 launch` (Python) before any node starts**, 1 s node init. Total about 31 s. Until then both lights are on (pins' power-up state).
 - Blockers found 2026-11-11, still unresolved:
   - **IMU working, 2026-11-14:**
     - The BNO085 is at 0x4A on `/dev/i2c-5` (I2C5-M3).
@@ -263,6 +265,7 @@ To check it: `ip -details link show can0 | grep -E "state|bitrate"`. You should 
     - The AX900's dead Bluetooth half is switched off by `/etc/udev/rules.d/61-hunker-ax900-no-bt.rules` (copy in `sysconfig/`). It de-authorizes the class-e0 interfaces of `3625:010b` and leaves the WiFi alone. Now there's a single adapter, `hci0`.
     - Controller: "Xbox Wireless Controller" `28:EA:0B:F4:B1:50`, Xbox Series (`045e:0b13`), BLE HID. Paired, bonded and **trusted**, so it should reconnect on power-up. It appears as `/dev/input/js0` and an `eventN` node.
     - **`/dev/input/event*` is root:input 660**, with an ACL only for gdm (the seat owner). `viking` must be in group `input` for joy_node (`usermod -aG input viking`, then re-login or reboot).
+    - **Fixed 2026-12-13: the seat ACL sometimes left the controller's event node at `group::---`**, so joy_node (as viking) couldn't open it and `/joy` never published (robot says "Controller is disconnected" while Bluetooth says connected). Seen on two boots in a row. Fix: `/etc/udev/rules.d/74-hunker-joystick-input-acl.rules` (copy in `sysconfig/`) adds a named `group:input:rw` ACL entry after 73-seat-late. Removing the `uaccess` tag (`TAG-=` in a 71- rule) did NOT work: 73-seat-late matches the sticky tag list. Check with `getfacl /dev/input/event6` (look for `group:input:rw-`).
     - Auto-reconnect after a reboot or power cycle: verified 2026-11-15.
   - **Safety/indicator test, 2026-11-15 (robot program run without a controller):** the fault LED counts 1 (`FAULT_CONTROLLER_DISCONNECTED`) and the enable lamp is off. The user confirmed both are correct.
     - **Buttons (user's choice, kept as coded):**
@@ -334,15 +337,11 @@ To check it: `ip -details link show can0 | grep -E "state|bitrate"`. You should 
 
 ## Rules for Claude
 - Ask before using `sudo`.
-- **Next session:** first ground balancing attempt (kP 0.8, kD 0.05, duty cap 0.10). Do it once onboard Pi power is fixed or a helper is available. Then add a wheel-speed term to stop drift.
-- **To do (user, 2026-11-25): on-robot test runs and data logging, started from the controller, with no tether.**
-  - The Ethernet tether is fine for software work in the field, but not while the robot is moving, and WiFi was dropped.
-  - The robot must run tests and record data **on command from the Xbox controller**, save it **locally on the Pi**, and let it be pulled off later over the tether (e.g. `scp`).
-  - Ideas to settle with the user:
-    - which button starts and stops a run, possibly with test selection; mind the existing B/X/Y/A/LB/RB mapping
-    - what to record at the 7 ms loop rate: time, state, tilt, tilt rate, error, P/D terms, duty L/R, wheel speeds, motor currents, bus voltage, faults, IMU age
-    - a CSV per run in a timestamped file, under e.g. `~/hunker_logs/`
-    - buffer in memory and write from a non-real-time thread, so SD writes don't stall the control loop
-    - feedback through rumble or the lamp when a run starts and stops
-    - a disk-space guard
+- **Next session:** first ground balancing attempt (kP 0.8, kD 0.05, duty cap 0.10), untethered; onboard power and run logging are ready. Then add a wheel-speed term to stop drift.
+- **Run logging (built and verified 2026-12-13, `src/RunLogger.{h,cpp}`):** the user asked (2026-11-25) for tests started from the controller with no tether, recorded on the Pi.
+  - **No new button: every armed period is a run.** B starts a file, and it closes 1 s after X, a link loss or an e-stop (so a fall after a cutoff is captured). Re-arming within that 1 s continues the same file.
+  - `~/hunker_logs/run_YYYYMMDD_HHMMSS.csv`, one row per 7 ms cycle: state, enabled/drive, IMU and link age, tilt and rate, error and rate, P/D terms, balance output, commanded and applied duty, wheel speeds, encoder positions, current, bus voltage, motor temp, Status 1 faults/warnings, Status 0 ages, loop dt, plus an `event` column with the log messages of that cycle. `#` header lines give build (git hash) and gains/limits.
+  - The loop only copies a row into a queue; a nice-19 writer thread writes and fsyncs about once a second. Queue full → rows dropped and counted, never blocking. No run starts with less than 1 GB free.
+  - First run (11.5 s, on the kickstand): 1644 rows, 0 dropped, loop dt mean 6.996 ms, max 7.21 ms.
+  - Fetch: `scp 'viking@10.42.76.111:hunker_logs/*.csv' .`
 - **Never send motor commands** (duty cycle, heartbeat/enable, or anything else that could spin a wheel) unless the user has confirmed that the wheel is clear and the battery is on. Listening with `candump` is fine.

@@ -68,6 +68,14 @@ void Robot::robotFunction()
     // Send heartbeat + wheel duty cycles every cycle, whatever the state
     m_myBalanceDrive.periodic();
 
+    // Run log: one row per cycle while enabled (+1 s after). Only copies into a queue.
+    RunLogger::Row row;
+    row.state = m_robotState;
+    row.enabled = g_myRobotNode->isRobotEnabled();
+    row.linkAgeMs = g_myRobotNode->controllerLinkAgeSec() * 1000.0;
+    m_myBalanceDrive.fillTelemetry(row);
+    g_myRobotNode->m_runLogger.cycle(row.enabled, row);
+
     isRunning = false;
 }
 

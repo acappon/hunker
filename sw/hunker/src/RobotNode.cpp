@@ -29,6 +29,7 @@ void RobotNode::init()
         m_isRobotEmergencyStopped = false;
 
         m_myGpio.initEnableAndFaultLED();
+        m_runLogger.setHeader(BalanceDrive::describeConfig());
         m_robot.init();
         m_linkProbe.start();
 
@@ -102,12 +103,24 @@ void RobotNode::writeLog(const char *fmt, ...)
                     (len >= static_cast<int>(sizeof buf)) ? " [truncated]" : "");
         m_lastLogMsg = buf;
         m_logRepeatCount = 0;
+
+        // Every printed message also goes into the run log's event column, except the
+        // 10 Hz tilt line (its numbers are in the row already).
+        if (std::strncmp(buf, "BalanceDrive: tilt", 18) != 0)
+        {
+            m_runLogger.note(buf);
+        }
     }
     catch (const std::exception &e)
     {
         RCLCPP_ERROR(this->get_logger(), "Exception in RobotNode::writeLog: %s", e.what());
         m_faultIndicator.setFault(FaultIndicator::FAULT_TYPE::FAULT_EXCEPTION, true);
     }
+}
+
+double RobotNode::imuAgeSec()
+{
+    return (this->now() - m_last_imu_msg_time).seconds();
 }
 
 bool RobotNode::isImuFresh(double maxAgeSec)

@@ -1,0 +1,17 @@
+# Hunker: make sure group "input" can always read the game controller's input nodes.
+#
+# Joysticks are tagged "uaccess" (70-uaccess.rules, and xpadneo's 60-xpadneo.rules), so
+# 73-seat-late.rules runs the uaccess builtin, which adds an ACL for the seat user (gdm).
+# On 2026-12-13 that ACL came out as "group::---" on /dev/input/event6 (the controller), on
+# two boots in a row, so group input lost read access: joy_node (user viking, group input)
+# could not open the controller and /joy never published.
+# (Removing the tag with TAG-= in a 71- rule did not help: 73-seat-late matches TAG==
+# against the sticky tag list, so the builtin still ran.)
+#
+# This runs after 73-seat-late and adds a NAMED group entry, which logind's later ACL
+# updates (seat/session changes) leave alone.
+#
+# Install: sudo cp sysconfig/etc/udev/rules.d/74-hunker-joystick-input-acl.rules /etc/udev/rules.d/
+#          sudo udevadm control --reload
+# Undo:    sudo rm /etc/udev/rules.d/74-hunker-joystick-input-acl.rules && sudo udevadm control --reload
+ACTION!="remove", SUBSYSTEM=="input", KERNEL=="event*|js*", ENV{ID_INPUT_JOYSTICK}=="1", RUN+="/usr/bin/setfacl -m g:input:rw $env{DEVNAME}"
