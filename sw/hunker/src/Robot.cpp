@@ -26,21 +26,10 @@ Robot::~Robot()
 {
 }
 
-static bool isRunning = true;
-static bool isErrorMsgLogged = false;
+// One control cycle. Called by RobotNode's real-time control thread every 5 ms, with
+// RobotNode::m_stateMutex held. (The overrun watchdog is in RobotNode::controlThreadMain.)
 void Robot::robotFunction()
 {
-    g_myRobotNode->m_faultIndicator.setFault(FaultIndicator::FAULT_WATCHDOG, isRunning);
-    if (isRunning)
-    {
-        if (!isErrorMsgLogged)
-        {
-            g_myRobotNode->writeLog("Robot function did not finish in time");
-            isErrorMsgLogged = true;
-        }
-    }
-    isRunning = true;
-
     periodic();
     switch (m_robotState)
     {
@@ -75,8 +64,6 @@ void Robot::robotFunction()
     row.linkAgeMs = g_myRobotNode->controllerLinkAgeSec() * 1000.0;
     m_myBalanceDrive.fillTelemetry(row);
     g_myRobotNode->m_runLogger.cycle(row.enabled, row);
-
-    isRunning = false;
 }
 
 std::string Robot::getRobotStateText()

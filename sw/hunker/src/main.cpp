@@ -18,7 +18,14 @@ int main(int argc, char *argv[])
     rclcpp::spin(g_myRobotNode);
 
     g_myRobotNode->writeLog("Shutting down...");
-    g_myRobotNode->emergencyStop();
+    {
+        std::lock_guard<PiMutex> lock(g_myRobotNode->stateMutex());
+        g_myRobotNode->emergencyStop();
+    }
+    // Let the control thread send a few cycles of "disabled" heartbeats, then stop it. It must
+    // stop before g_myRobotNode is reset, since the control code uses g_myRobotNode.
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    g_myRobotNode->stopControlLoop();
 
     // Destroying the node destroys BalanceDrive, which sends the "all disabled" CAN
     // heartbeat, and MyGpio, which turns the enable lamp off and releases the lights.

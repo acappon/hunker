@@ -7,11 +7,23 @@ class RobotNode : public rclcpp::Node
 {
 public:
     RobotNode();
-    ~RobotNode();
-    void init();
+    ~RobotNode();   // stops the control thread (if still running), the probe, then the log thread
+    void init();    // sets everything up and starts the real-time control thread
+
+    // Stops the control thread and waits for it. Must be called before g_myRobotNode is reset,
+    // because the control code reaches the node through g_myRobotNode. Safe to call twice.
+    void stopControlLoop();
+    PiMutex& stateMutex() { return m_stateMutex; }   // for main()'s final emergencyStop()
+
+    // Control loop: its own SCHED_FIFO thread, every kControlPeriodUs (200 Hz).
+    static constexpr long kControlPeriodUs = 5000;
+    static constexpr int kControlPriority = 80;   // SCHED_FIFO; viking's rtprio limit is 90
 
     // printf-style log. An exact repeat of the previous message is not printed, only counted.
     // Each printed line starts with how many repeats of the message before it were suppressed.
+    // Thread-safe and non-blocking: the message is queued and printed by a normal-priority log
+    // thread, so the control thread never waits on stdout/journald. If the queue is full the
+    // message is dropped and counted.
     void writeLog(const char *fmt, ...) __attribute__((format(printf, 2, 3)));
     void writeLog(const std::string &msg) { writeLog("%s", msg.c_str()); }
     bool isRobotEnabled();
@@ -77,13 +89,16 @@ public:
         NUMBER_OF_AXES
     } IMU_AXES;
 
-    std::array<double, NUMBER_OF_AXES> m_imu_orientation; 
-    std::array<double, NUMBER_OF_AXES> m_imu_linear_acceleration; 
-    std::array<double, NUMBER_OF_AXES> m_imu_angular_velocity; 
+    // Written by the /imu callback, read by the control thread: both hold m_stateMutex.
+    std::array<double, NUMBER_OF_AXES> m_imu_orientation{};        // zero = invalid until the first message
+    std::array<double, NUMBER_OF_AXES> m_imu_linear_acceleration{};
+    std::array<double, NUMBER_OF_AXES> m_imu_angular_velocity{};
 
 private: // functions
     void safetyFunction();
-    void robotFunction();
+    void robotFunction();         // one control cycle; called by the control thread with m_stateMutex held
+    void controlThreadMain();
+    void logThreadMain();
  
     void checkControllerConnection();
     void checkRobotEnableDisable();
@@ -101,6 +116,15 @@ private: // functions
     void sendXboxRumble();
 
 private: // data
+    // Everything the control thread shares with the ROS callbacks (/joy, /imu, the 250 ms
+    // safety timer) is accessed only with this held: the control thread holds it for a whole
+    // cycle, the callbacks for their (short, non-blocking) bodies. Lock order: m_stateMutex,
+    // then m_logMutex, then RunLogger's mutexes.
+    PiMutex m_stateMutex;
+    std::thread m_controlThread;
+    std::atomic<bool> m_controlStop{false};
+    uint64_t m_controlOverruns = 0;    // cycles that ran past their 5 ms slot (control thread only)
+
     Robot m_robot;
     ControllerLinkProbe m_linkProbe;
     std::string m_lastProbeStatus;     // logged when it changes
@@ -110,16 +134,26 @@ private: // data
     rclcpp::Publisher<sensor_msgs::msg::JoyFeedback>::SharedPtr m_feedback_publisher;
     rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr m_imu_sub;
 
-    rclcpp::Time m_last_joy_msg_time;
-    rclcpp::Time m_last_imu_msg_time;
+    // steady_clock, not rclcpp::Time: the control thread must not call into rclcpp.
+    std::chrono::steady_clock::time_point m_last_joy_msg_time{};
+    std::chrono::steady_clock::time_point m_last_imu_msg_time{};
+    bool m_rumbleRequested = false;    // set under the lock, published after it is released
     bool m_isControllerConnected;
     bool m_isRobotEnabled;
     bool m_isRobotEmergencyStopped;
 
     rclcpp::TimerBase::SharedPtr m_safetyTimer;
-    rclcpp::TimerBase::SharedPtr m_robotTimer;
 
-    std::string m_lastLogMsg;          // last message actually printed
+    // Log queue (see writeLog). m_logMutex also guards the repeat suppression state.
+    PiMutex m_logMutex;
+    std::condition_variable_any m_logCv;
+    std::deque<std::string> m_logQueue;
+    bool m_logStop = false;
+    uint64_t m_logDropped = 0;
+    std::thread m_logThread;
+    static constexpr size_t kMaxLogQueue = 2000;
+
+    std::string m_lastLogMsg;          // last message queued
     unsigned m_logRepeatCount = 0;     // exact repeats of it suppressed since
 };
 

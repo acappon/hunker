@@ -101,7 +101,7 @@
 - **Decision, 2026-11-11: everything stays in C++**, including the 200 Hz loop and the CAN driver. The robot code is C++/ROS2 in `sw/hunker`. The earlier idea of a Python driver is dropped.
   - **2026-11-11: `BalanceDrive` now uses our own driver** (see "SPARK MAX CAN driver" below). `sparkcan` is no longer linked.
     - `BalanceDrive::init()` opens `can0`. It writes no parameters and never burns flash.
-    - `BalanceDrive::periodic()` is called once at the end of every `Robot::robotFunction()` (7 ms timer).
+    - `BalanceDrive::periodic()` is called once at the end of every `Robot::robotFunction()` (5 ms control cycle).
       - It polls CAN, then sends the heartbeat and the L/R duty cycles.
       - The motors are enabled only when the robot is enabled **and** both SPARKs have reported Status 0 within 100 ms.
       - States that don't call `update()` get duty 0.
@@ -113,8 +113,13 @@
       - Y is the start button only for fixed-leg testing; the user wants it back later.
       - The joystick is **off while balancing** (`kJoystickScale = 0.0` in `Robot::balancingPeriodic()`). The left motor's inversion now applies to the joystick term as well as the balance term. Before raising the scale, check the stick sign, and consider steering by shifting the balance angle (lean) instead of adding raw duty.
       - The tilt log line (10 Hz) prints in every state, including disabled.
-    - Not built yet:
-      - the 200 Hz dedicated thread from the control design (the loop still runs from the ROS timer)
+    - **200 Hz real-time control thread (built and verified 2026-12-13, `RobotNode::controlThreadMain`).** Replaced the 7 ms ROS wall timer.
+      - **Why:** the timer ran in the ROS executor thread, and ROS wrote every log line to `~/.ros/log/<node>_*.log` on the SD card from inside it. A write can block for over a second while the card is busy (measured 1.7 s during a 400 MB write). Right after boot the loop froze for **926 ms** → `/joy` stale → e-stop on B.
+      - SCHED_FIFO 80, cores 4–7 (A76), absolute `clock_nanosleep` every 5 ms. An overrun (cycle finishing past its slot) sets `FAULT_WATCHDOG`, is logged, and restarts the schedule from now.
+      - Shared state: one priority-inheritance mutex (`PiMutex`, `m_stateMutex`), held for the whole cycle and briefly by the `/joy`, `/imu` and 250 ms safety callbacks. Their timestamps are `steady_clock`, so the control thread never calls rclcpp. Lock order: state → log → RunLogger.
+      - `writeLog` only queues (max 2000, drops counted); a normal-priority `hunker_log` thread prints. Rumble is published after the lock is released.
+      - Measured (disarmed and armed): worst wake-up delay 0.09–0.17 ms, lock wait ≤ 0.024 ms, cycle work ≤ 0.23 ms; run-log dt 4.92–5.09 ms. A summary line is logged every 10 s ("Control loop, last 10 s: …").
+      - `main()` e-stops under the lock, waits 30 ms, then `stopControlLoop()` **before** `g_myRobotNode.reset()` (the control code uses `g_myRobotNode`). Clean exit in about 0.35 s.
   - For one-off bench tests, use `cansend` and `candump`.
 
 ## History
@@ -198,16 +203,23 @@ candump -t a -x can0        # SPARK MAX status frames should appear when 12V is 
 To check it: `ip -details link show can0 | grep -E "state|bitrate"`. You should see `bitrate 1000000` and `ERROR-ACTIVE`.
 
 ## Running the robot software
-- `/home/viking/hunker/run_hunker.sh` sources ROS, `sw/ros_ws` (IMU driver) and `sw/hunker`. It then launches `sw/hunker/launch/hunker_all.launch.py`, which starts:
+- `/home/viking/hunker/run_hunker.sh` sources ROS, `sw/ros_ws` (IMU driver) and `sw/hunker`, then **starts the three programs directly** (since 2026-12-13; `sw/hunker/launch/hunker_all.launch.py` does the same job and is kept for reference):
   - `joy_node`, which publishes `/joy` (autorepeat 20 Hz)
   - the BNO085 driver
   - `RobotNode`
+  - All with `--disable-external-lib-logs` (no `~/.ros/log` files; see the control thread notes). Output goes to the journal with `[joy]`/`[imu]`/`[robot]` prefixes.
+  - If any one exits, the script stops the others and exits 1, so systemd restarts all three (verified). SIGINT/SIGTERM → clean stop, exit 0 (so `kill -INT <main pid>` stops the service **without** a restart).
+  - **The body is inside `main()`**: bash reads scripts as it runs, and editing the file under a running copy once made that copy start a second RobotNode (2026-12-13). Even so, prefer editing it while the service is stopped.
+  - Restarting the service needs sudo. Without it: `kill -INT` a child (e.g. RobotNode) → the script exits 1 → systemd restarts everything in 3 s.
 - **Initial testing (user's choice, 2026-11-11):** Claude started and stopped the program for each test. Superseded 2026-12-13 by the boot service below. The motors stay disabled until the controller's B button enables the robot.
 - **Starts at power-up since 2026-12-13.** `/home/viking/hunker/hunker.service` (installed and enabled) runs `run_hunker.sh` as user `viking`. Install/remove commands are in the file's header.
   - **Claude no longer starts the program by hand for tests**: it is already running. Use `sta.sh`, `stop.sh`, `live_log.sh` (or `systemctl`/`journalctl -u hunker.service`). Stop the service before running a second copy by hand.
   - It does **not** wait for `network-online.target` (with no cable the wait-online services would hold start-up for up to 2 min). It waits for Bluetooth, systemd-networkd and the `can0` device.
   - **Verified untethered 2026-12-13:** Ethernet out, power cycle → lights go dark at about 30 s, B arms (lamp flashes), X disarms, run log written.
-  - Start-up time, measured from power-on: about 13.8 s boot ROM + U-Boot, 9.3 s Linux + systemd until the service starts, **7.2 s for `ros2 launch` (Python) before any node starts**, 1 s node init. Total about 31 s. Until then both lights are on (pins' power-up state).
+  - Start-up time, measured from power-on (2026-12-13): about 13.8 s boot ROM + U-Boot, 9.3 s Linux + systemd until the service starts, 7.2 s for `ros2 launch` (Python) before any node starts, 1 s node init. Total about 31 s. Until then both lights are on (pins' power-up state).
+    - **U-Boot menu wait removed:** `/etc/u-boot-menu/conf.d/hunker.conf` (copy in `sysconfig/`) sets `U_BOOT_PROMPT="0"`. It must go there: Ubuntu's `/usr/share/u-boot-menu/conf.d/ubuntu.conf` overrides `/etc/default/u-boot`. Linux now starts at 11.7 s instead of 13.8 s.
+    - Dropping `ros2 launch` saved **nothing** on the first cold boot: the programs still came up 6.7 s after the service started. `run_hunker.sh` now logs "start at uptime" and "ROS environment ready at uptime" to find out where it goes (sourcing at cold boot vs loading the ROS libraries).
+    - Not tried yet: booting without the initramfs (MMC and ext4 are built into the kernel; needs `root=PARTUUID=`), worth about 3–4 s.
 - Blockers found 2026-11-11, still unresolved:
   - **IMU working, 2026-11-14:**
     - The BNO085 is at 0x4A on `/dev/i2c-5` (I2C5-M3).
@@ -340,8 +352,9 @@ To check it: `ip -details link show can0 | grep -E "state|bitrate"`. You should 
 - **Next session:** first ground balancing attempt (kP 0.8, kD 0.05, duty cap 0.10), untethered; onboard power and run logging are ready. Then add a wheel-speed term to stop drift.
 - **Run logging (built and verified 2026-12-13, `src/RunLogger.{h,cpp}`):** the user asked (2026-11-25) for tests started from the controller with no tether, recorded on the Pi.
   - **No new button: every armed period is a run.** B starts a file, and it closes 1 s after X, a link loss or an e-stop (so a fall after a cutoff is captured). Re-arming within that 1 s continues the same file.
-  - `~/hunker_logs/run_YYYYMMDD_HHMMSS.csv`, one row per 7 ms cycle: state, enabled/drive, IMU and link age, tilt and rate, error and rate, P/D terms, balance output, commanded and applied duty, wheel speeds, encoder positions, current, bus voltage, motor temp, Status 1 faults/warnings, Status 0 ages, loop dt, plus an `event` column with the log messages of that cycle. `#` header lines give build (git hash) and gains/limits.
+  - `~/hunker_logs/run_YYYYMMDD_HHMMSS.csv`, one row per 5 ms control cycle: state, enabled/drive, IMU and link age, tilt and rate, error and rate, P/D terms, balance output, commanded and applied duty, wheel speeds, encoder positions, current, bus voltage, motor temp, Status 1 faults/warnings, Status 0 ages, loop dt, plus an `event` column with the log messages of that cycle. `#` header lines give build (git hash) and gains/limits.
   - The loop only copies a row into a queue; a nice-19 writer thread writes and fsyncs about once a second. Queue full → rows dropped and counted, never blocking. No run starts with less than 1 GB free.
-  - First run (11.5 s, on the kickstand): 1644 rows, 0 dropped, loop dt mean 6.996 ms, max 7.21 ms.
+  - First run (11.5 s, on the kickstand, old 7 ms timer): 1644 rows, 0 dropped. With the 5 ms thread: 1051 rows in 5.25 s, dt 4.92–5.09 ms.
+  - The `build` header line is the git hash at the last CMake configure, so it can be stale (it said `1df7014+dirty` for later builds).
   - Fetch: `scp 'viking@10.42.76.111:hunker_logs/*.csv' .`
 - **Never send motor commands** (duty cycle, heartbeat/enable, or anything else that could spin a wheel) unless the user has confirmed that the wheel is clear and the battery is on. Listening with `candump` is fine.

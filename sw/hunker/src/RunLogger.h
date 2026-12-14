@@ -5,7 +5,7 @@
 //
 // A run starts when the robot is enabled (B) and ends 1 s after it is disabled (X, link loss,
 // e-stop), so the fall after a cutoff is captured too. Each run is one CSV file in
-// ~/hunker_logs/, one row per 7 ms robot cycle, plus a few '#' header lines (gains, build).
+// ~/hunker_logs/, one row per 5 ms control cycle, plus a few '#' header lines (gains, build).
 //
 // The robot loop only copies a fixed-size Row into a memory queue (one short mutex hold).
 // A separate low-priority thread formats and writes the rows, so a slow SD card write can
@@ -23,6 +23,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "PiMutex.h"
 
 class RunLogger
 {
@@ -81,18 +83,19 @@ private:
         std::string path;   // START only
     };
 
-    void startRun();
+    void startRun(double now);
     void stopRun();
     void writerLoop();
     static std::string logDir();
 
-    std::mutex m_mutex;
-    std::condition_variable m_cv;
+    // PiMutex (priority inheritance): the real-time control thread takes these too.
+    PiMutex m_mutex;
+    std::condition_variable_any m_cv;
     std::deque<Cmd> m_queue;
     bool m_quit = false;
     std::thread m_writer;
 
-    std::mutex m_noteMutex;
+    PiMutex m_noteMutex;
     std::string m_pendingNote;
 
     std::atomic<bool> m_recording{false};

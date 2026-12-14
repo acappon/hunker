@@ -12,6 +12,7 @@ Files placed on the Orange Pi 5 by hand during bring-up. Paths mirror the real o
 | `etc/udev/rules.d/61-hunker-ax900-no-bt.rules` | Switch off the AX900's dead Bluetooth half so BlueZ only uses the UB500 |
 | `etc/udev/rules.d/60-gpio.rules` | `/dev/gpiochip*` → group `gpio` |
 | `etc/udev/rules.d/74-hunker-joystick-input-acl.rules` | Give group `input` read/write on the game controller nodes (the seat ACL sometimes left it `group::---`, so joy_node could not open the controller) |
+| `etc/u-boot-menu/conf.d/hunker.conf` | `U_BOOT_PROMPT="0"`: no 2 s U-Boot menu wait (overrides Ubuntu's `/usr/share/u-boot-menu/conf.d/ubuntu.conf`) |
 | `etc/security/limits.d/90-hunker-rtprio.conf` | Real-time priority for `viking` |
 | `usr/src/rtl8851bu-1.0/dkms.conf` | Our DKMS config for the WiFi driver |
 

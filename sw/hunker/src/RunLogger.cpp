@@ -31,7 +31,7 @@ RunLogger::~RunLogger()
         stopRun();
     }
     {
-        std::lock_guard<std::mutex> lock(m_mutex);
+        std::lock_guard<PiMutex> lock(m_mutex);
         m_quit = true;
     }
     m_cv.notify_one();
@@ -54,7 +54,7 @@ void RunLogger::setHeader(const std::string& header)
 
 void RunLogger::note(const char* text)
 {
-    std::lock_guard<std::mutex> lock(m_noteMutex);
+    std::lock_guard<PiMutex> lock(m_noteMutex);
     if (!m_pendingNote.empty())
     {
         m_pendingNote += "; ";
@@ -62,7 +62,7 @@ void RunLogger::note(const char* text)
     m_pendingNote += text;
 }
 
-void RunLogger::startRun()
+void RunLogger::startRun(double now)
 {
     const std::string dir = logDir();
     mkdir(dir.c_str(), 0755);   // EEXIST is fine
@@ -81,20 +81,19 @@ void RunLogger::startRun()
     }
 
     char stamp[32];
-    const std::time_t now = std::time(nullptr);
+    const std::time_t wallNow = std::time(nullptr);
     std::tm tm{};
-    localtime_r(&now, &tm);
+    localtime_r(&wallNow, &tm);
     std::strftime(stamp, sizeof stamp, "%Y%m%d_%H%M%S", &tm);
 
     ++m_runNumber;
     m_dropped = 0;
-    m_runStart = steadyNow();
-    m_lastCycle = m_runStart;
+    m_runStart = now;
     m_recording = true;
 
     Cmd cmd{Cmd::START, {}, dir + "/run_" + stamp + ".csv"};
     {
-        std::lock_guard<std::mutex> lock(m_mutex);
+        std::lock_guard<PiMutex> lock(m_mutex);
         m_queue.push_back(std::move(cmd));
     }
     m_cv.notify_one();
@@ -107,7 +106,7 @@ void RunLogger::stopRun()
     Cmd cmd{Cmd::STOP, {}, {}};
     std::snprintf(cmd.row.event, sizeof cmd.row.event, "%llu", static_cast<unsigned long long>(m_dropped));
     {
-        std::lock_guard<std::mutex> lock(m_mutex);
+        std::lock_guard<PiMutex> lock(m_mutex);
         m_queue.push_back(std::move(cmd));
     }
     m_cv.notify_one();
@@ -138,7 +137,7 @@ void RunLogger::cycle(bool enabled, Row& row)
         }
         else
         {
-            startRun();
+            startRun(now);
         }
     }
     else if (!enabled && m_prevEnabled && m_recording)
@@ -152,7 +151,7 @@ void RunLogger::cycle(bool enabled, Row& row)
     {
         std::string text;
         {
-            std::lock_guard<std::mutex> lock(m_noteMutex);
+            std::lock_guard<PiMutex> lock(m_noteMutex);
             text = m_writeErrorText;
         }
         g_myRobotNode->writeLog("RunLogger: write error: %s", text.c_str());
@@ -161,6 +160,10 @@ void RunLogger::cycle(bool enabled, Row& row)
     if (!m_recording)
     {
         m_lastCycle = now;
+        // Notes made while not recording are dropped, so the first row of a run carries
+        // only what happened just before it started (e.g. "Robot ENABLED").
+        std::lock_guard<PiMutex> lock(m_noteMutex);
+        m_pendingNote.clear();
         return;
     }
 
@@ -168,7 +171,7 @@ void RunLogger::cycle(bool enabled, Row& row)
     row.loopDtMs = (now - m_lastCycle) * 1000.0;
     m_lastCycle = now;
     {
-        std::lock_guard<std::mutex> lock(m_noteMutex);
+        std::lock_guard<PiMutex> lock(m_noteMutex);
         if (!m_pendingNote.empty())
         {
             std::snprintf(row.event, sizeof row.event, "%s", m_pendingNote.c_str());
@@ -178,7 +181,7 @@ void RunLogger::cycle(bool enabled, Row& row)
 
     bool queued = false;
     {
-        std::lock_guard<std::mutex> lock(m_mutex);
+        std::lock_guard<PiMutex> lock(m_mutex);
         if (m_queue.size() < kMaxQueued)
         {
             m_queue.push_back(Cmd{Cmd::ROW, row, {}});
@@ -238,7 +241,7 @@ void RunLogger::writerLoop()
     setpriority(PRIO_PROCESS, 0, 19);
 
     auto fail = [this](const std::string& what) {
-        std::lock_guard<std::mutex> lock(m_noteMutex);
+        std::lock_guard<PiMutex> lock(m_noteMutex);
         m_writeErrorText = what + ": " + std::strerror(errno);
         m_writeError = true;
     };
@@ -248,7 +251,7 @@ void RunLogger::writerLoop()
     for (;;)
     {
         {
-            std::unique_lock<std::mutex> lock(m_mutex);
+            std::unique_lock<PiMutex> lock(m_mutex);
             m_cv.wait_for(lock, std::chrono::milliseconds(200), [this] { return m_quit || !m_queue.empty(); });
             batch.swap(m_queue);
             if (batch.empty() && m_quit)
