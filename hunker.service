@@ -3,6 +3,7 @@
 #   sudo cp /home/viking/hunker/hunker.service /etc/systemd/system/
 #   sudo systemctl daemon-reload
 #   sudo systemctl enable hunker.service     # start at every boot
+# After editing this file:  sudo cp it again, then  sudo systemctl daemon-reload
 # Control: sta.sh / stop.sh / live_log.sh in /home/viking/hunker
 #
 # The motors stay disabled after start-up until the robot is enabled from the controller (B).
@@ -23,6 +24,9 @@ After=bluetooth.service systemd-networkd.service sys-subsystem-net-devices-can0.
 Type=simple
 User=viking
 LimitRTPRIO=90
+# RobotNode locks its memory (mlockall) so the 200 Hz control thread never waits on a page
+# read from the SD card; the default 8 MB limit is far too small (~200 MB is locked).
+LimitMEMLOCK=infinity
 ExecStart=/home/viking/hunker/run_hunker.sh
 KillSignal=SIGINT
 TimeoutStopSec=10
