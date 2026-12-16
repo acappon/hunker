@@ -61,6 +61,13 @@ private:
     double m_vTerm = 0.0;                 // last wheel-speed term
     double m_xTerm = 0.0;                 // last wheel-position term
     bool m_xRefValid = false;             // position reference latched at the start of balancing
+    double m_heading = 0.0;               // rad, integrated yaw rate (+ = turned left); arbitrary zero
+    double m_yawRate = 0.0;               // rad/s, + = turning left
+    bool m_headingValid = false;
+    std::chrono::steady_clock::time_point m_lastHeadingTime{};
+    double m_headRef = 0.0;
+    bool m_headRefValid = false;
+    double m_steer = 0.0;                 // last steering duty (left +, right −)
     double m_xRef = 0.0;                  // m
     bool m_driving = false;               // last heartbeat enabled the SPARKs
 
@@ -114,7 +121,15 @@ private:
     // far away doesn't make it fight hard. Test 8, 2026-12-15.
     static constexpr double kX = 0.12;
     static constexpr double kMaxPositionTerm = 0.05;
-    static constexpr double kV = 0.25;   // was 0.15 (test 6: balanced 22 s, drift still slowly sped up)
+    static constexpr double kV = 0.25;
+
+    // Heading hold (yaw), from the integrated IMU yaw rate, not the wheels (they slip on dirt
+    // and sand). Steering duty s = kHeadingP·(heading − start heading) + kHeadingD·yaw rate,
+    // clamped to ±kMaxSteer; left gets +s, right −s. Try 8 turned ~43° in a minute with none.
+    // Rough scale: 0.02 duty difference ≈ 0.2 m/s per wheel ≈ 50°/s of turn, so these are small.
+    static constexpr double kHeadingP = 0.05;   // duty per rad (10° → 0.009)
+    static constexpr double kHeadingD = 0.02;   // duty per rad/s
+    static constexpr double kMaxSteer = 0.03;   // was 0.15 (test 6: balanced 22 s, drift still slowly sped up)
 
     // Motor RPM → wheel m/s: 16T:80T belt (5:1), 8" (0.203 m) wheel.
     // Needs Position/Velocity Conversion Factor = 1.0 on both SPARKs (they were NaN until

@@ -100,6 +100,31 @@ static bool imuTilt(double& tilt, double& tiltRate)
     return true;
 }
 
+// Yaw rate: rotation rate about the true vertical, rad/s, + = counter-clockwise seen from
+// above (turning LEFT). It is the gyro vector projected on u (world up in the sensor frame),
+// so it doesn't depend on how the IMU is mounted or how far the robot leans. Gyro-only: no
+// wheel slip (dirt/sand) and no magnetometer (motors), drift ~1°/min.
+static bool imuYawRate(double& yawRate)
+{
+    using A = RobotNode::IMU_AXES;
+    const auto& q = g_myRobotNode->m_imu_orientation;
+    const auto& w = g_myRobotNode->m_imu_angular_velocity;
+
+    double qw = q[A::W], qx = q[A::X], qy = q[A::Y], qz = q[A::Z];
+    const double n = std::sqrt(qw * qw + qx * qx + qy * qy + qz * qz);
+    if (!(n > 0.5))
+    {
+        return false;
+    }
+    qw /= n; qx /= n; qy /= n; qz /= n;
+
+    const double ux = 2.0 * (qx * qz - qw * qy);
+    const double uy = 2.0 * (qy * qz + qw * qx);
+    const double uz = 1.0 - 2.0 * (qx * qx + qy * qy);
+    yawRate = ux * w[A::X] + uy * w[A::Y] + uz * w[A::Z];
+    return std::isfinite(yawRate);
+}
+
 bool BalanceDrive::getTiltError(double& error, double& rate) const
 {
     double tilt = 0.0;
@@ -124,8 +149,8 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
     if (!m_isEnabled)
     {
         m_dutyL = m_dutyR = 0.0;
-        m_balanceOutput = m_pTerm = m_dTerm = m_vTerm = m_xTerm = 0.0;
-        m_xRefValid = false;
+        m_balanceOutput = m_pTerm = m_dTerm = m_vTerm = m_xTerm = m_steer = 0.0;
+        m_xRefValid = m_headRefValid = false;
         return;
     }
 
@@ -174,6 +199,26 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
     //              the right wheel forward). So right is inverted.
     // Left motor:  mirrored on the other leg, so positive = forward (confirmed in the
     //              repeat test once the left belt was loosened).
+    // Heading hold: heading = integrated IMU yaw rate (see periodic()); reference latched
+    // when balancing starts. Turned left (heading +) -> left wheel faster, right slower.
+    // Differential only, so it doesn't change the balance push.
+    if (m_headingValid)
+    {
+        if (!m_headRefValid)
+        {
+            m_headRef = m_heading;
+            m_headRefValid = true;
+        }
+        m_steer = std::clamp(kHeadingP * (m_heading - m_headRef) + kHeadingD * m_yawRate,
+                             -kMaxSteer, kMaxSteer);
+    }
+    else
+    {
+        m_steer = 0.0;
+    }
+    addLeftControl += m_steer;
+    addRightControl -= m_steer;
+
     m_dutyR = std::clamp(-(balance_output + addRightControl), -kDutyLimit, kDutyLimit);
     m_dutyL = std::clamp(balance_output + addLeftControl, -kDutyLimit, kDutyLimit);
 }
@@ -245,9 +290,10 @@ void BalanceDrive::logTilt()
         std::snprintf(speeds, sizeof speeds, "vL=%+.2f vR=%+.2f m/s", vL, vR);
     else
         std::snprintf(speeds, sizeof speeds, "wheel speed unknown");
-    g_myRobotNode->writeLog("BalanceDrive: tilt=%.1f° rate=%.1f°/s accelTilt=%.1f° err=%.1f° bal=%.3f L=%.3f R=%.3f %s",
+    g_myRobotNode->writeLog("BalanceDrive: tilt=%.1f° rate=%.1f°/s accelTilt=%.1f° err=%.1f° bal=%.3f L=%.3f R=%.3f %s hdg=%+.1f° yaw=%+.1f°/s",
                             tilt * kRadToDeg, tilt_rate * kRadToDeg, accelTilt * kRadToDeg,
-                            (kBalanceAngle - tilt) * kRadToDeg, m_balanceOutput, m_dutyL, m_dutyR, speeds);
+                            (kBalanceAngle - tilt) * kRadToDeg, m_balanceOutput, m_dutyL, m_dutyR, speeds,
+                            m_heading * kRadToDeg, m_yawRate * kRadToDeg);
 }
 
 void BalanceDrive::periodic()
@@ -258,6 +304,30 @@ void BalanceDrive::periodic()
     }
 
     m_bus->poll();
+
+    // Heading: integrate the IMU yaw rate every cycle (all states), so it is current when
+    // balancing starts. Only with fresh IMU data; dt capped so a gap can't add a jump.
+    {
+        const auto t = std::chrono::steady_clock::now();
+        const double dt = std::chrono::duration<double>(t - m_lastHeadingTime).count();
+        m_lastHeadingTime = t;
+        double yr = 0.0;
+        if (g_myRobotNode->isImuFresh(0.1) && imuYawRate(yr))
+        {
+            m_yawRate = yr;
+            if (m_headingValid)
+            {
+                m_heading += yr * std::min(dt, 0.02);
+            }
+            m_headingValid = true;
+        }
+        else
+        {
+            m_yawRate = 0.0;
+            m_headingValid = false;
+            m_headRefValid = false;
+        }
+    }
 
     // Status 2 (encoder velocity/position) is off after every SPARK power-up. Ask for it
     // whenever it is missing, at most once a second (also covers a SPARK brownout/reboot).
@@ -280,8 +350,8 @@ void BalanceDrive::periodic()
     if (!m_updatedThisCycle)
     {
         m_dutyL = m_dutyR = 0.0;
-        m_balanceOutput = m_pTerm = m_dTerm = m_vTerm = m_xTerm = 0.0;
-        m_xRefValid = false;   // not balancing this cycle: next start takes a new reference
+        m_balanceOutput = m_pTerm = m_dTerm = m_vTerm = m_xTerm = m_steer = 0.0;
+        m_xRefValid = m_headRefValid = false;   // not balancing: next start takes new references
     }
     m_updatedThisCycle = false;
 
@@ -304,11 +374,11 @@ void BalanceDrive::periodic()
 
 std::string BalanceDrive::describeConfig()
 {
-    char buf[384];
+    char buf[512];
     std::snprintf(buf, sizeof buf,
-                  "kP=%.3f duty/rad, kD=%.3f duty/(rad/s), kV=%.3f duty/(m/s), kX=%.3f duty/m (max %.2f), kBalanceAngle=%.4f rad (%.1f deg), "
+                  "kP=%.3f duty/rad, kD=%.3f duty/(rad/s), kV=%.3f duty/(m/s), kX=%.3f duty/m (max %.2f), kHeadingP=%.3f duty/rad, kHeadingD=%.3f duty/(rad/s) (max %.2f), kBalanceAngle=%.4f rad (%.1f deg), "
                   "kMaxOutput=%.3f, kDutyLimit=%.3f, kStartWindow=%.1f deg, kTiltCutoff=%.1f deg",
-                  kP, kD, kV, kX, kMaxPositionTerm, kBalanceAngle, kBalanceAngle * kRadToDeg, kMaxOutput, kDutyLimit,
+                  kP, kD, kV, kX, kMaxPositionTerm, kHeadingP, kHeadingD, kMaxSteer, kBalanceAngle, kBalanceAngle * kRadToDeg, kMaxOutput, kDutyLimit,
                   kStartWindow * kRadToDeg, kTiltCutoff * kRadToDeg);
     return buf;
 }
@@ -333,6 +403,9 @@ void BalanceDrive::fillTelemetry(RunLogger::Row& r) const
     r.dutyL = m_dutyL;
     r.dutyR = m_dutyR;
     r.drive = m_driving;
+    r.headingDeg = m_heading * kRadToDeg;
+    r.yawRateDps = m_yawRate * kRadToDeg;
+    r.steer = m_steer;
 
     double vL = 0.0, vR = 0.0;
     r.speedOk = getWheelSpeeds(vL, vR);

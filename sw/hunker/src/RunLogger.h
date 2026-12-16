@@ -52,6 +52,8 @@ public:
         uint8_t tempL = 0, tempR = 0;          // °C
         uint8_t faultsL = 0, faultsR = 0, warnL = 0, warnR = 0;   // Status 1 active bits
         long s0AgeL = -1, s0AgeR = -1;         // Status 0 age, ms
+        double headingDeg = 0, yawRateDps = 0; // integrated IMU yaw (+ = left), its rate
+        double steer = 0;                      // heading-hold duty (left +, right −)
         char event[96] = {};                   // non-empty on rows where something happened
     };
 
