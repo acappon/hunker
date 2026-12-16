@@ -100,7 +100,7 @@ private:
     // forward, which gets the wheels under the body, tips it back, and the angle term then
     // brakes. Stops the steady drift seen in tests 2-5 (any balance-angle error made it creep
     // and speed up). Also cancels motor back-EMF (~0.075 duty per m/s at 13 V). Test 6, 2026-12-15.
-    static constexpr double kV = 0.15;
+    static constexpr double kV = 0.25;   // was 0.15 (test 6: balanced 22 s, drift still slowly sped up)
 
     // Motor RPM → wheel m/s: 16T:80T belt (5:1), 8" (0.203 m) wheel.
     // Needs Position/Velocity Conversion Factor = 1.0 on both SPARKs (they were NaN until
