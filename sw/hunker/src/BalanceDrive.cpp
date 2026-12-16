@@ -124,7 +124,8 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
     if (!m_isEnabled)
     {
         m_dutyL = m_dutyR = 0.0;
-        m_balanceOutput = m_pTerm = m_dTerm = m_vTerm = 0.0;
+        m_balanceOutput = m_pTerm = m_dTerm = m_vTerm = m_xTerm = 0.0;
+        m_xRefValid = false;
         return;
     }
 
@@ -136,7 +137,24 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
     m_dTerm = kD * tilt_rate;
     double vL = 0.0, vR = 0.0;
     m_vTerm = getWheelSpeeds(vL, vR) ? kV * 0.5 * (vL + vR) : 0.0;   // 0 if encoders stale
-    double balance_output = std::clamp(m_pTerm + m_dTerm + m_vTerm, -kMaxOutput, kMaxOutput);
+
+    // Position hold: reference = where the wheels were when balancing started.
+    double x = 0.0;
+    if (getGroundPosition(x))
+    {
+        if (!m_xRefValid)
+        {
+            m_xRef = x;
+            m_xRefValid = true;
+        }
+        m_xTerm = std::clamp(kX * (x - m_xRef), -kMaxPositionTerm, kMaxPositionTerm);
+    }
+    else
+    {
+        m_xTerm = 0.0;
+    }
+
+    double balance_output = std::clamp(m_pTerm + m_dTerm + m_vTerm + m_xTerm, -kMaxOutput, kMaxOutput);
 
     // No fresh, valid IMU data, or tilted past the cutoff: never balance on it.
     // Robot::periodic() leaves BALANCING in both cases; this is a second line of defence.
@@ -158,6 +176,25 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
     //              repeat test once the left belt was loosened).
     m_dutyR = std::clamp(-(balance_output + addRightControl), -kDutyLimit, kDutyLimit);
     m_dutyL = std::clamp(balance_output + addLeftControl, -kDutyLimit, kDutyLimit);
+}
+
+// Mean ground position from the encoder positions (motor rotations). Forward = left +,
+// right − (same as speed). Motor rotations → metres: / gear ratio × wheel circumference.
+bool BalanceDrive::getGroundPosition(double& x) const
+{
+    x = 0.0;
+    if (!m_left || !m_right)
+    {
+        return false;
+    }
+    const long ageL = m_left->status2AgeMs(), ageR = m_right->status2AgeMs();
+    const float pL = m_left->status2().positionRotations, pR = m_right->status2().positionRotations;
+    if (ageL < 0 || ageL > 100 || ageR < 0 || ageR > 100 || !std::isfinite(pL) || !std::isfinite(pR))
+    {
+        return false;
+    }
+    x = 0.5 * (pL - pR) / kGearRatio * M_PI * kWheelDiameterM;
+    return true;
 }
 
 // Wheel ground speed from the NEO hall encoders (Status 2), m/s, + = that wheel forward.
@@ -243,7 +280,8 @@ void BalanceDrive::periodic()
     if (!m_updatedThisCycle)
     {
         m_dutyL = m_dutyR = 0.0;
-        m_balanceOutput = m_pTerm = m_dTerm = m_vTerm = 0.0;
+        m_balanceOutput = m_pTerm = m_dTerm = m_vTerm = m_xTerm = 0.0;
+        m_xRefValid = false;   // not balancing this cycle: next start takes a new reference
     }
     m_updatedThisCycle = false;
 
@@ -266,11 +304,11 @@ void BalanceDrive::periodic()
 
 std::string BalanceDrive::describeConfig()
 {
-    char buf[256];
+    char buf[384];
     std::snprintf(buf, sizeof buf,
-                  "kP=%.3f duty/rad, kD=%.3f duty/(rad/s), kV=%.3f duty/(m/s), kBalanceAngle=%.4f rad (%.1f deg), "
+                  "kP=%.3f duty/rad, kD=%.3f duty/(rad/s), kV=%.3f duty/(m/s), kX=%.3f duty/m (max %.2f), kBalanceAngle=%.4f rad (%.1f deg), "
                   "kMaxOutput=%.3f, kDutyLimit=%.3f, kStartWindow=%.1f deg, kTiltCutoff=%.1f deg",
-                  kP, kD, kV, kBalanceAngle, kBalanceAngle * kRadToDeg, kMaxOutput, kDutyLimit,
+                  kP, kD, kV, kX, kMaxPositionTerm, kBalanceAngle, kBalanceAngle * kRadToDeg, kMaxOutput, kDutyLimit,
                   kStartWindow * kRadToDeg, kTiltCutoff * kRadToDeg);
     return buf;
 }

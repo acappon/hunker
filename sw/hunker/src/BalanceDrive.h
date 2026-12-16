@@ -38,6 +38,10 @@ public:
     // missing, older than 100 ms, or not a number.
     bool getWheelSpeeds(double& left, double& right) const;
 
+    // Mean ground position of the two wheels (m, + = forward), from the encoders. False if
+    // Status 2 is missing, stale or not a number.
+    bool getGroundPosition(double& x) const;
+
     // Copies this cycle's controller and motor values into a run-log row. Call after periodic().
     void fillTelemetry(RunLogger::Row& row) const;
 
@@ -55,6 +59,9 @@ private:
     double m_balanceOutput = 0.0;   // last balance term, for the log
     double m_pTerm = 0.0, m_dTerm = 0.0;   // last PD terms (before clamping), for the run log
     double m_vTerm = 0.0;                 // last wheel-speed term
+    double m_xTerm = 0.0;                 // last wheel-position term
+    bool m_xRefValid = false;             // position reference latched at the start of balancing
+    double m_xRef = 0.0;                  // m
     bool m_driving = false;               // last heartbeat enabled the SPARKs
 
     void logTilt();   // 10 lines/s, in every state
@@ -100,6 +107,13 @@ private:
     // forward, which gets the wheels under the body, tips it back, and the angle term then
     // brakes. Stops the steady drift seen in tests 2-5 (any balance-angle error made it creep
     // and speed up). Also cancels motor back-EMF (~0.075 duty per m/s at 13 V). Test 6, 2026-12-15.
+    // Wheel-position gain, duty per metre from where balancing started (+ = forward of it),
+    // same sign as the displacement, for the same reason as kV: forward of the spot ->
+    // drive forward a bit -> body tips back -> it rolls back to the spot. kV/kX ~ 2 s is the
+    // return time scale. Its contribution is limited to +-kMaxPositionTerm so being pushed
+    // far away doesn't make it fight hard. Test 8, 2026-12-15.
+    static constexpr double kX = 0.12;
+    static constexpr double kMaxPositionTerm = 0.05;
     static constexpr double kV = 0.25;   // was 0.15 (test 6: balanced 22 s, drift still slowly sped up)
 
     // Motor RPM → wheel m/s: 16T:80T belt (5:1), 8" (0.203 m) wheel.
