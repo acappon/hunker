@@ -72,6 +72,10 @@ public:
     // disabled (not e-stopped) and B is refused until replies return. Probe reads every
     // 100 ms with ~30 ms round trip, so normal age is <= ~0.15 s. See ControllerLinkProbe.h.
     static constexpr double kLinkStaleSec = 0.4;
+    // Rumble the controller once (published by the safety timer, outside the lock).
+    // Call with m_stateMutex held, e.g. from the control cycle.
+    void requestRumble() { m_rumbleRequested = true; }
+
     bool isControllerLinkOk() const { return m_linkProbe.secondsSinceLastReply() <= kLinkStaleSec; }
     double controllerLinkAgeSec() const { return m_linkProbe.secondsSinceLastReply(); }
 

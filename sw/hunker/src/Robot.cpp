@@ -150,11 +150,13 @@ void Robot::periodic()
                 if (!tiltOk)
                 {
                     g_myRobotNode->writeLog("Y ignored: no fresh IMU data");
+                    g_myRobotNode->requestRumble();
                 }
                 else if (std::fabs(tiltError) > BalanceDrive::kStartWindow)
                 {
                     g_myRobotNode->writeLog("Y ignored: tilt error %.1f° is outside ±%.0f°",
                                             tiltError * kRadToDeg, BalanceDrive::kStartWindow * kRadToDeg);
+                    g_myRobotNode->requestRumble();   // tells the person holding the robot
                 }
                 else if (isBalancingPossible())
                 {

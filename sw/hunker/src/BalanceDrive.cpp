@@ -124,7 +124,7 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
     if (!m_isEnabled)
     {
         m_dutyL = m_dutyR = 0.0;
-        m_balanceOutput = m_pTerm = m_dTerm = 0.0;
+        m_balanceOutput = m_pTerm = m_dTerm = m_vTerm = 0.0;
         return;
     }
 
@@ -134,7 +134,9 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
     // --- PD correction, clamped ---
     m_pTerm = kP * tilt_error;
     m_dTerm = kD * tilt_rate;
-    double balance_output = std::clamp(m_pTerm + m_dTerm, -kMaxOutput, kMaxOutput);
+    double vL = 0.0, vR = 0.0;
+    m_vTerm = getWheelSpeeds(vL, vR) ? kV * 0.5 * (vL + vR) : 0.0;   // 0 if encoders stale
+    double balance_output = std::clamp(m_pTerm + m_dTerm + m_vTerm, -kMaxOutput, kMaxOutput);
 
     // No fresh, valid IMU data, or tilted past the cutoff: never balance on it.
     // Robot::periodic() leaves BALANCING in both cases; this is a second line of defence.
@@ -241,7 +243,7 @@ void BalanceDrive::periodic()
     if (!m_updatedThisCycle)
     {
         m_dutyL = m_dutyR = 0.0;
-        m_balanceOutput = m_pTerm = m_dTerm = 0.0;
+        m_balanceOutput = m_pTerm = m_dTerm = m_vTerm = 0.0;
     }
     m_updatedThisCycle = false;
 
@@ -266,9 +268,9 @@ std::string BalanceDrive::describeConfig()
 {
     char buf[256];
     std::snprintf(buf, sizeof buf,
-                  "kP=%.3f duty/rad, kD=%.3f duty/(rad/s), kBalanceAngle=%.4f rad (%.1f deg), "
+                  "kP=%.3f duty/rad, kD=%.3f duty/(rad/s), kV=%.3f duty/(m/s), kBalanceAngle=%.4f rad (%.1f deg), "
                   "kMaxOutput=%.3f, kDutyLimit=%.3f, kStartWindow=%.1f deg, kTiltCutoff=%.1f deg",
-                  kP, kD, kBalanceAngle, kBalanceAngle * kRadToDeg, kMaxOutput, kDutyLimit,
+                  kP, kD, kV, kBalanceAngle, kBalanceAngle * kRadToDeg, kMaxOutput, kDutyLimit,
                   kStartWindow * kRadToDeg, kTiltCutoff * kRadToDeg);
     return buf;
 }

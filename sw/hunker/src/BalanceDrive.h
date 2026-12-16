@@ -54,6 +54,7 @@ private:
     bool m_updatedThisCycle = false;
     double m_balanceOutput = 0.0;   // last balance term, for the log
     double m_pTerm = 0.0, m_dTerm = 0.0;   // last PD terms (before clamping), for the run log
+    double m_vTerm = 0.0;                 // last wheel-speed term
     bool m_driving = false;               // last heartbeat enabled the SPARKs
 
     void logTilt();   // 10 lines/s, in every state
@@ -76,17 +77,30 @@ private:
     // held at the balance point tilt = 36.6° (two holds, 35.6–37.3°); tipping FORWARD makes
     // tilt DECREASE, and the gyro tilt rate has the same sign as d(tilt)/dt.
     // (The old 0.779 rad = 44.6° came from accel.x, which reads 1.36× too high.)
-    static constexpr double kBalanceAngle = 0.639;   // rad (36.6°)
+    // Ground tests 2-3 (2026-12-15): at 36.6° it always crept backward, leaning further back as it
+    // sped up = true balance point is forward of 36.6° (smaller tilt). Estimated ~2.5° from the
+    // near-stationary start of test 3 (lean -0.9° with kP 1.6).
+    // Test 4 at 34.1°: stood still ~0.6 s, then crept FORWARD, about 3x faster than test 3
+    // crept back at 36.6° -> true point ~35.8-36.0°.
+    // Test 5 at 35.8°: crept forward, a little slower -> true point between 35.8° and 36.6°.
+    static constexpr double kBalanceAngle = 0.632;   // rad (36.2°); tried 0.639 (back), 0.595/0.625 (fwd)
 
     // Proportional gain, duty per radian of tilt error (error + = tipped forward).
     // Holding a tilt against gravity needs ≈ 0.37 duty/rad (9.6 kg, 5:1, 8" wheel,
     // NEO-class stall torque); 0.8 ≈ 2× that. 5° error → 0.07 duty.
-    static constexpr double kP = 0.8;
+    static constexpr double kP = 1.6;   // was 0.8; too weak in ground test 2 (2026-12-15)
 
     // Derivative gain, duty per rad/s of tilt rate (from the gyro, not differenced).
     // Same sign as kP (rate sign verified by the hand-tilt test). Wheel direction confirmed
     // 2026-11-25. 0.05: a 1 rad/s (57°/s) tip adds 0.05 duty.
-    static constexpr double kD = 0.05;
+    static constexpr double kD = 0.08;   // was 0.05
+
+    // Wheel-speed gain, duty per m/s of mean wheel ground speed (+ = forward), added to the
+    // balance output with the SAME sign as the speed: rolling forward -> drive a bit harder
+    // forward, which gets the wheels under the body, tips it back, and the angle term then
+    // brakes. Stops the steady drift seen in tests 2-5 (any balance-angle error made it creep
+    // and speed up). Also cancels motor back-EMF (~0.075 duty per m/s at 13 V). Test 6, 2026-12-15.
+    static constexpr double kV = 0.15;
 
     // Motor RPM → wheel m/s: 16T:80T belt (5:1), 8" (0.203 m) wheel.
     // Needs Position/Velocity Conversion Factor = 1.0 on both SPARKs (they were NaN until
@@ -101,7 +115,7 @@ private:
 
     // Hard limit on what is actually sent to each SPARK, balance + joystick combined.
     // Bench-test value. Motor type (brushless) and encoder are now confirmed (2026-11-25).
-    static constexpr double kDutyLimit = 0.10;
+    static constexpr double kDutyLimit = 0.15;   // was 0.10 (ground test 3, 2026-12-15)
 };
 
 #endif   // BALANCEDRIVE_H

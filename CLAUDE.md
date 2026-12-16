@@ -105,8 +105,8 @@
       - It polls CAN, then sends the heartbeat and the L/R duty cycles.
       - The motors are enabled only when the robot is enabled **and** both SPARKs have reported Status 0 within 100 ms.
       - States that don't call `update()` get duty 0.
-    - The duty sent is hard-limited to `kDutyLimit` = 0.10 (balance + joystick combined). Motor type (brushless) and encoders were confirmed 2026-11-25, so this can be raised once balancing works.
-    - **Balance start and cutoff (2026-11-18, built, NOT yet tested with motors):**
+    - The duty sent is hard-limited to `kDutyLimit` = 0.15 (balance + joystick combined; was 0.10 until 2026-12-15).
+    - **Balance start and cutoff (2026-11-18; used in the first ground balance tests 2026-12-15):**
       - **Y** starts balancing only from LANDING/HUNKERED, with fresh IMU data and the tilt error within **±5°** (`kStartWindow`). Otherwise it's ignored and the reason logged.
       - While BALANCING, any of these goes back to LANDING (armed, duty 0), with the reason logged: **A**; IMU invalid or more than 100 ms old; error beyond **±20°** (`kTiltCutoff`). `update()` also zeroes the balance term in those cases.
       - Y and A are latched presses (`takeButtonPress`), consumed every cycle in every state, so a stale press can't act later and holding Y doesn't auto-restart after a cutoff.
@@ -161,7 +161,7 @@
   - Fixed over CAN with `cansend` (user approved): wrote REV's defaults (1.0; 136 = 0.03125), then Persist Parameters. Verified after a real power cycle that both SPARKs restarted, no float parameter is NaN, and velocity matches the rate computed from position.
   - REV Hardware Client 2 doesn't show these factors and has no obvious "restore defaults", so CAN was the only route. **Keep the USB cable out when power-cycling**: USB keeps the SPARK's logic alive through a battery cycle.
   - Both are set to **brushless** (user checked in REV Hardware Client 2).
-  - Smart current limits, probably set by the user early on for safety: stall 30 A on both (REV default 80); free 20 A left, 30 A right (default 20). They cap balancing torque, and the left/right mismatch should be evened out.
+  - Smart current limits: stall 30 A, free 30 A on both since 2026-12-15 (left free was 20 A). Open Loop Ramp Rate was 10 s on both (made balancing impossible); now 0.
 - **Encoder (Status 2), verified 2026-11-25 by hand-turning:**
   - Motor rotations and RPM (conversion factors 1.0). One wheel turn = 5 motor rotations (80T:16T).
   - **Wheel forward = left +, right −**, the same signs as duty.
@@ -356,7 +356,14 @@ To check it: `ip -details link show can0 | grep -E "state|bitrate"`. You should 
 
 ## Rules for Claude
 - Ask before using `sudo`.
-- **Next session:** first ground balancing attempt (kP 0.8, kD 0.05, duty cap 0.10), untethered; onboard power, start at boot (~25 s), the 200 Hz RT control thread and run logging are ready. Then add a wheel-speed term to stop drift. Optional: initramfs removal (see "Running the robot software"), once the user has a fresh SD image (planned the evening of 2026-12-13).
+- **FIRST BALANCE, 2026-12-15 (untethered, run logs in `~/hunker_logs/run_20261215_*.csv`):** try 6 balanced on its own for **22.3 s**: crept forward to 0.47 m/s, bumped a fence, recovered (lean −2.5° → steady in ~0.5 s), crept back into it twice more, then sat still against it until X. Lean within ±0.7° while free; max |duty| 0.074 of the 0.15 cap.
+  - **Current controller** (`BalanceDrive`): duty = kP·err + kD·rate + **kV·v** (v = mean wheel speed, + = forward), clamped to 0.15. **kP 1.6, kD 0.08, kV 0.15 duty per m/s, kBalanceAngle 0.632 rad (36.2°), kDutyLimit/kMaxOutput 0.15.**
+  - kV has the SAME sign as v: rolling forward → drive harder forward → wheels get under the body → it tips back → the angle term brakes. It also cancels motor back-EMF (~0.075 duty per m/s at 13 V).
+  - How we got there: try 1 (kP 0.8, cap 0.10) backed up and fell: **both SPARKs had Open Loop Ramp Rate 10 s** (output slewed 0.002 per 20 ms). User set ramp 0 and smart current limits 30 A/30 A on both in REV Hardware Client 2; verified over CAN after a power cycle (params 56, 59, 60, 114). Try 2: held up but crept back, leaning 4–6°. Try 3 (kP 1.6, kD 0.08, cap 0.15): smooth, no oscillation, crept back. Tries 4–5: balance angle 34.1° crept forward fast, 35.8° crept forward slower → true point ~36.2°. Try 6: added kV.
+  - **Voltage compensation is on in both SPARKs** (param 74 = 2, nominal param 75 = 11 V), so applied output ≈ duty × 11/Vbus (~0.85 at 13 V). Keep it (behaviour stays the same as the battery drains).
+  - Param IDs from the old `sw/sparkcan/include/SparkBase.hpp` enum match 26.1.5 (checked 112/113/136): 56 open-loop ramp, 59/60/61 smart current stall/free/rpm, 74/75 voltage comp, 114 closed-loop ramp.
+  - The start-window lamp (solid while armed and within ±5°) and rumble on a refused Y (added 2026-12-15) work.
+- **Next session:** kV 0.15 → ~0.25 (drift still slowly accelerated); then a wheel-**position** term so it holds a spot; then joystick driving (shift the target speed, not raw duty); then raise the cap. More open space. Optional: initramfs removal (see "Running the robot software") once the user has a fresh SD image.
 - **Run logging (built and verified 2026-12-13, `src/RunLogger.{h,cpp}`):** the user asked (2026-11-25) for tests started from the controller with no tether, recorded on the Pi.
   - **No new button: every armed period is a run.** B starts a file, and it closes 1 s after X, a link loss or an e-stop (so a fall after a cutoff is captured). Re-arming within that 1 s continues the same file.
   - `~/hunker_logs/run_YYYYMMDD_HHMMSS.csv`, one row per 5 ms control cycle: state, enabled/drive, IMU and link age, tilt and rate, error and rate, P/D terms, balance output, commanded and applied duty, wheel speeds, encoder positions, current, bus voltage, motor temp, Status 1 faults/warnings, Status 0 ages, loop dt, plus an `event` column with the log messages of that cycle. `#` header lines give build (git hash) and gains/limits.

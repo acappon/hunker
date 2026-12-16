@@ -30,6 +30,7 @@ public:
     void robotFunction();
 
     std::string getRobotStateText();
+    ROBOT_STATE getRobotState() const { return m_robotState; }
     int getTurnCount();
 
     void periodic();

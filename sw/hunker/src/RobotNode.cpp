@@ -526,7 +526,23 @@ void RobotNode::updateLEDs()
                 std::string sMsg = "updateLEDs: Robot ENABLED, state ";
                 sMsg += m_robot.getRobotStateText();
                 writeLog(sMsg);
-                flashEnableLED();
+
+                // Armed and within the balance start window: lamp SOLID, so the person
+                // holding the robot knows Y will be accepted. Otherwise it flashes.
+                const Robot::ROBOT_STATE st = m_robot.getRobotState();
+                double err = 0.0, rate = 0.0;
+                const bool inStartWindow =
+                    (st == Robot::ROBOT_STATE_LANDING || st == Robot::ROBOT_STATE_HUNKERED) &&
+                    m_robot.m_myBalanceDrive.getTiltError(err, rate) &&
+                    std::fabs(err) <= BalanceDrive::kStartWindow;
+                if (inStartWindow)
+                {
+                    m_myGpio.setEnableLED(true);
+                }
+                else
+                {
+                    flashEnableLED();
+                }
             }
         }
         m_faultIndicator.update();
