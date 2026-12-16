@@ -133,6 +133,8 @@ private: // data
     ControllerLinkProbe m_linkProbe;
     std::string m_lastProbeStatus;     // logged when it changes
     bool m_lastLinkOk = false;         // logged when it changes
+    std::string m_lastLedState;        // updateLEDs state, logged when it changes
+    void logLedState(const std::string &state);
 
     rclcpp::Subscription<sensor_msgs::msg::Joy>::SharedPtr m_joystick_sub;
     rclcpp::Publisher<sensor_msgs::msg::JoyFeedback>::SharedPtr m_feedback_publisher;

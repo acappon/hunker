@@ -238,9 +238,9 @@ void RobotNode::writeLog(const char *fmt, ...)
         m_logCv.notify_one();
 
         // Every printed message also goes into the run log's event column, except the
-        // periodic status lines: the 10 Hz tilt line (its numbers are in the row) and the
-        // 250 ms LED/controller status.
-        static const char* const kNotNoted[] = {"BalanceDrive: tilt", "updateLEDs:", "Controller is disconnected, no /joy"};
+        // 10 Hz tilt line (its numbers are in the row). LED/controller status lines are
+        // logged only when they change, so they're kept.
+        static const char* const kNotNoted[] = {"BalanceDrive: tilt"};
         bool noted = true;
         for (const char* prefix : kNotNoted)
         {
@@ -406,7 +406,7 @@ void RobotNode::checkControllerConnection()
     const double joyAge = secondsSince(m_last_joy_msg_time);
     if (joyAge > kControllerTimeoutSec)
     {
-        writeLog("Controller is disconnected, no /joy for %.2f s", joyAge);
+        // Logged once, on the change (below); this runs every 250 ms.
         m_isControllerConnected = false;
         // Drop any press latched before the loss.
         std::fill(std::begin(m_joy_pressed), std::end(m_joy_pressed), false);
@@ -441,7 +441,7 @@ void RobotNode::checkControllerConnection()
         }
         else
         {
-            writeLog("Controller is disconnected");
+            writeLog("Controller is disconnected (no /joy for %.2f s)", joyAge);
         }
     }
 }
@@ -456,7 +456,13 @@ void RobotNode::checkRobotEnableDisable()
 
     if (pressedB)
     {
-        if (!isRobotEnabled())
+        if (m_isRobotEmergencyStopped)
+        {
+            // enableRobot() would refuse anyway; say so instead of "Robot ENABLED".
+            writeLog("Not enabling: EMERGENCY STOPPED (restart the program to clear)");
+            m_rumbleRequested = true;
+        }
+        else if (!isRobotEnabled())
         {
             // Sticks must be centred, so nothing moves the moment the robot enables.
             // (The sticks read 0 from the first /joy message with this joy_node + xpadneo, and
@@ -502,7 +508,7 @@ void RobotNode::updateLEDs()
 {
     if (m_isRobotEmergencyStopped)
     {
-        writeLog("updateLEDs: ESTOP");
+        logLedState("ESTOP");
 
         m_myGpio.setEnableLED(false);
         m_myGpio.setFaultLED(true);
@@ -511,21 +517,19 @@ void RobotNode::updateLEDs()
     {
         if (!m_isControllerConnected)
         {
-            writeLog("updateLEDs: XBox NOT connected");
+            logLedState("XBox NOT connected");
             m_myGpio.setEnableLED(false);
         }
         else
         {
             if (!m_isRobotEnabled)
             {
-                writeLog("updateLEDs: Robot disabled");
+                logLedState("Robot disabled");
                 m_myGpio.setEnableLED(true);
             }
             else
             {
-                std::string sMsg = "updateLEDs: Robot ENABLED, state ";
-                sMsg += m_robot.getRobotStateText();
-                writeLog(sMsg);
+                logLedState(std::string("Robot ENABLED, state ") + m_robot.getRobotStateText());
 
                 // Armed and within the balance start window: lamp SOLID, so the person
                 // holding the robot knows Y will be accepted. Otherwise it flashes.
@@ -546,6 +550,16 @@ void RobotNode::updateLEDs()
             }
         }
         m_faultIndicator.update();
+    }
+}
+
+// The 250 ms LED update logs its state only when it changes (it used to log every tick).
+void RobotNode::logLedState(const std::string &state)
+{
+    if (state != m_lastLedState)
+    {
+        writeLog("updateLEDs: %s", state.c_str());
+        m_lastLedState = state;
     }
 }
 

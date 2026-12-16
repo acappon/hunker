@@ -347,8 +347,8 @@ To check it: `ip -details link show can0 | grep -E "state|bitrate"`. You should 
       - Fix: there's no custom handler any more. rclcpp's handler makes `spin()` return, and `main()` then does `emergencyStop()`, destroys the node (BalanceDrive sends the disable heartbeat), and calls `rclcpp::shutdown()`.
       - `MyGpio`'s destructor turns the enable lamp off before releasing the lines, without logging, because `g_myRobotNode` is already null then.
       - Verified: "process has finished cleanly".
-    - The log is noisy: "Controller is disconnected" and "updateLEDs" are logged every 250 ms.
-    - Minor: after an e-stop, pressing B logs "Robot ENABLED" even though `enableRobot()` refuses and the robot stays e-stopped. Only the message is wrong.
+    - **Log cleanup, 2026-12-16 (tested):** the LED state ("updateLEDs: …") and "Controller is disconnected (no /joy for N s)" are logged **only when they change** (were every 250 ms, ~650 lines each per 10 min), and now also go into the run log's event column. The tilt line still prints (identical lines suppressed, ~1/s at rest).
+    - **Fixed 2026-12-16 (tested):** B while e-stopped used to log "Robot ENABLED" although nothing enabled. Now it logs "Not enabling: EMERGENCY STOPPED (restart the program to clear)" and rumbles.
 - Safety guard: if no `/imu` message has arrived within 100 ms, `BalanceDrive` forces the balance term to 0, so only the joystick drives the wheels. Without this guard, a missing IMU gives tilt = 0 and therefore a constant −0.069 duty as soon as the robot is enabled.
 
 ## Backups
