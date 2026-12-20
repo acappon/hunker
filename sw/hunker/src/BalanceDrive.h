@@ -46,7 +46,27 @@ public:
     void fillTelemetry(RunLogger::Row& row) const;
 
     // One line describing gains and limits, for the top of each run log.
-    static std::string describeConfig();
+    std::string describeConfig() const;
+
+    // ---- Balance-point calibration (Menu while balancing) ----
+    // While balancing, the time-average of the tilt IS the balance point (no net gravity
+    // torque on average). Validated on try 9 (7.5 min): every 10 s window averaged 36.3-37.0°,
+    // whole run 36.69°. Averages kCalSeconds of balancing; aborts on a disturbance (|err| >
+    // kCalMaxErr, |v| > kCalMaxSpeed) or if balancing stops; rejects a result more than
+    // kCalMaxChange from the current value. Accepted values are slewed in (no step) and saved
+    // to kBalanceAngleFile by a background thread (never file I/O in the control thread).
+    // Rumbles: 1 = started, 2 = accepted, 3 = refused/aborted/rejected.
+    void startCalibration();
+    void loadBalanceAngle();          // call once at start-up (not from the control thread)
+    double balanceAngle() const { return m_balanceAngle; }
+    static constexpr double kCalSeconds = 10.0;
+    static constexpr double kCalMaxErr = 4.0 * M_PI / 180.0;
+    static constexpr double kCalMaxSpeed = 0.4;                      // m/s
+    static constexpr double kCalMaxChange = 3.0 * M_PI / 180.0;
+    static constexpr double kBalanceSlew = 0.5 * M_PI / 180.0;       // rad/s toward a new value
+    static constexpr double kBalanceAngleMin = 25.0 * M_PI / 180.0;  // sanity range for the file
+    static constexpr double kBalanceAngleMax = 50.0 * M_PI / 180.0;
+    static std::string balanceAngleFile();   // ~/hunker_config/balance_angle (degrees, text)
 
     // Balancing may only START within this much of the balance point (Y press).
     static constexpr double kStartWindow = 5.0 * M_PI / 180.0;    // rad
@@ -57,6 +77,13 @@ private:
     bool m_isEnabled = false;
     bool m_updatedThisCycle = false;
     double m_balanceOutput = 0.0;   // last balance term, for the log
+
+    double m_balanceAngle = kDefaultBalanceAngle;   // rad, in use (slews toward m_balanceTarget)
+    double m_balanceTarget = kDefaultBalanceAngle;
+    bool m_calActive = false;
+    double m_calSum = 0.0;
+    long m_calSamples = 0;
+    void finishCalibration();
     double m_pTerm = 0.0, m_dTerm = 0.0;   // last PD terms (before clamping), for the run log
     double m_vTerm = 0.0;                 // last wheel-speed term
     double m_xTerm = 0.0;                 // last wheel-position term
@@ -97,7 +124,9 @@ private:
     // Test 4 at 34.1°: stood still ~0.6 s, then crept FORWARD, about 3x faster than test 3
     // crept back at 36.6° -> true point ~35.8-36.0°.
     // Test 5 at 35.8°: crept forward, a little slower -> true point between 35.8° and 36.6°.
-    static constexpr double kBalanceAngle = 0.632;   // rad (36.2°); tried 0.639 (back), 0.595/0.625 (fwd)
+    // Default only: the balance point in use is m_balanceAngle, loaded at start-up from
+    // kBalanceAngleFile (written by the Menu calibration) when that file is valid.
+    static constexpr double kDefaultBalanceAngle = 0.632;   // rad (36.2°); tried 0.639 (back), 0.595/0.625 (fwd)
 
     // Proportional gain, duty per radian of tilt error (error + = tipped forward).
     // Holding a tilt against gravity needs ≈ 0.37 duty/rad (9.6 kg, 5:1, 8" wheel,

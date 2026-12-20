@@ -118,6 +118,20 @@ void Robot::periodic()
     // disabled (or outside the start window) can't act later.
     const bool pressedY = g_myRobotNode->takeButtonPress(RobotNode::JOY_Y);
     const bool pressedA = g_myRobotNode->takeButtonPress(RobotNode::JOY_A);
+    const bool pressedMenu = g_myRobotNode->takeButtonPress(RobotNode::JOY_START);   // Menu (☰)
+
+    if (pressedMenu)
+    {
+        if (m_robotState == ROBOT_STATE_BALANCING)
+        {
+            m_myBalanceDrive.startCalibration();
+        }
+        else
+        {
+            g_myRobotNode->writeLog("Menu ignored: balance calibration only while balancing");
+            g_myRobotNode->requestRumble(3);
+        }
+    }
 
     double tiltError = 0.0, tiltRate = 0.0;
     const bool tiltOk = m_myBalanceDrive.getTiltError(tiltError, tiltRate);

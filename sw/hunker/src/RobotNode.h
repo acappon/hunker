@@ -74,7 +74,8 @@ public:
     static constexpr double kLinkStaleSec = 0.4;
     // Rumble the controller once (published by the safety timer, outside the lock).
     // Call with m_stateMutex held, e.g. from the control cycle.
-    void requestRumble() { m_rumbleRequested = true; }
+    // Queue n short rumble pulses (one per 500 ms, played by the safety timer).
+    void requestRumble(int pulses = 1) { m_rumblePulses += pulses; }
 
     bool isControllerLinkOk() const { return m_linkProbe.secondsSinceLastReply() <= kLinkStaleSec; }
     double controllerLinkAgeSec() const { return m_linkProbe.secondsSinceLastReply(); }
@@ -117,7 +118,7 @@ private: // functions
     void imu_callback(const sensor_msgs::msg::Imu::SharedPtr msg);
 
     bool areAllJoysticksInDeadzone();
-    void sendXboxRumble();
+    void sendXboxRumble(double intensity = 0.5);
 
 private: // data
     // Everything the control thread shares with the ROS callbacks (/joy, /imu, the 250 ms
@@ -143,7 +144,8 @@ private: // data
     // steady_clock, not rclcpp::Time: the control thread must not call into rclcpp.
     std::chrono::steady_clock::time_point m_last_joy_msg_time{};
     std::chrono::steady_clock::time_point m_last_imu_msg_time{};
-    bool m_rumbleRequested = false;    // set under the lock, published after it is released
+    int m_rumblePulses = 0;            // queued pulses (under the lock); played after it is released
+    bool m_rumbleOn = false;           // safety-timer thread only
     bool m_isControllerConnected;
     bool m_isRobotEnabled;
     bool m_isRobotEmergencyStopped;

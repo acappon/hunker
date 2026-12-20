@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <sys/stat.h>
 
 static constexpr double kRadToDeg = 180.0 / M_PI;
 
@@ -135,7 +137,7 @@ bool BalanceDrive::getTiltError(double& error, double& rate) const
     }
     // tilt DECREASES when the robot tips forward (hand-tilt test, 2026-11-18), so the
     // error and rate are negated: + = tipped forward = need to drive forward to catch up.
-    error = kBalanceAngle - tilt;
+    error = m_balanceAngle - tilt;
     rate = -rate;
     return true;
 }
@@ -158,6 +160,35 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
     const bool tiltOk = getTiltError(tilt_error, tilt_rate);
 
     // --- PD correction, clamped ---
+    // Calibration: average the raw tilt over kCalSeconds of balancing.
+    if (m_calActive)
+    {
+        double rawTilt = 0.0, rawRate = 0.0, vl = 0.0, vr = 0.0;
+        const bool spd = getWheelSpeeds(vl, vr);
+        const double v = 0.5 * (vl + vr);
+        if (!tiltOk || !imuTilt(rawTilt, rawRate))
+        {
+            m_calActive = false;
+            g_myRobotNode->writeLog("Calibration ABORTED: no IMU data");
+            g_myRobotNode->requestRumble(3);
+        }
+        else if (std::fabs(tilt_error) > kCalMaxErr || (spd && std::fabs(v) > kCalMaxSpeed))
+        {
+            m_calActive = false;
+            g_myRobotNode->writeLog("Calibration ABORTED: disturbed (err %.1f°, speed %.2f m/s); hands off and level ground",
+                                    tilt_error * kRadToDeg, v);
+            g_myRobotNode->requestRumble(3);
+        }
+        else
+        {
+            m_calSum += rawTilt;
+            if (++m_calSamples >= static_cast<long>(kCalSeconds * 200.0))
+            {
+                finishCalibration();
+            }
+        }
+    }
+
     m_pTerm = kP * tilt_error;
     m_dTerm = kD * tilt_rate;
     double vL = 0.0, vR = 0.0;
@@ -292,7 +323,7 @@ void BalanceDrive::logTilt()
         std::snprintf(speeds, sizeof speeds, "wheel speed unknown");
     g_myRobotNode->writeLog("BalanceDrive: tilt=%.1f° rate=%.1f°/s accelTilt=%.1f° err=%.1f° bal=%.3f L=%.3f R=%.3f %s hdg=%+.1f° yaw=%+.1f°/s",
                             tilt * kRadToDeg, tilt_rate * kRadToDeg, accelTilt * kRadToDeg,
-                            (kBalanceAngle - tilt) * kRadToDeg, m_balanceOutput, m_dutyL, m_dutyR, speeds,
+                            (m_balanceAngle - tilt) * kRadToDeg, m_balanceOutput, m_dutyL, m_dutyR, speeds,
                             m_heading * kRadToDeg, m_yawRate * kRadToDeg);
 }
 
@@ -352,8 +383,20 @@ void BalanceDrive::periodic()
         m_dutyL = m_dutyR = 0.0;
         m_balanceOutput = m_pTerm = m_dTerm = m_vTerm = m_xTerm = m_steer = 0.0;
         m_xRefValid = m_headRefValid = false;   // not balancing: next start takes new references
+        if (m_calActive)
+        {
+            m_calActive = false;
+            g_myRobotNode->writeLog("Calibration CANCELLED: balancing stopped");
+            g_myRobotNode->requestRumble(3);
+        }
     }
     m_updatedThisCycle = false;
+
+    // A newly calibrated balance point is moved in gradually, not as a step.
+    {
+        constexpr double step = kBalanceSlew * 0.005;
+        m_balanceAngle += std::clamp(m_balanceTarget - m_balanceAngle, -step, step);
+    }
 
     logTilt();
 
@@ -372,13 +415,13 @@ void BalanceDrive::periodic()
     m_right->setDutyCycle(drive ? static_cast<float>(m_dutyR) : 0.0f);
 }
 
-std::string BalanceDrive::describeConfig()
+std::string BalanceDrive::describeConfig() const
 {
     char buf[512];
     std::snprintf(buf, sizeof buf,
                   "kP=%.3f duty/rad, kD=%.3f duty/(rad/s), kV=%.3f duty/(m/s), kX=%.3f duty/m (max %.2f), kHeadingP=%.3f duty/rad, kHeadingD=%.3f duty/(rad/s) (max %.2f), kBalanceAngle=%.4f rad (%.1f deg), "
                   "kMaxOutput=%.3f, kDutyLimit=%.3f, kStartWindow=%.1f deg, kTiltCutoff=%.1f deg",
-                  kP, kD, kV, kX, kMaxPositionTerm, kHeadingP, kHeadingD, kMaxSteer, kBalanceAngle, kBalanceAngle * kRadToDeg, kMaxOutput, kDutyLimit,
+                  kP, kD, kV, kX, kMaxPositionTerm, kHeadingP, kHeadingD, kMaxSteer, m_balanceAngle, m_balanceAngle * kRadToDeg, kMaxOutput, kDutyLimit,
                   kStartWindow * kRadToDeg, kTiltCutoff * kRadToDeg);
     return buf;
 }
@@ -433,4 +476,82 @@ void BalanceDrive::fillTelemetry(RunLogger::Row& r) const
         r.posL = m_left->status2().positionRotations;
         r.posR = m_right->status2().positionRotations;
     }
+}
+
+// ---- Balance-point calibration ----
+
+std::string BalanceDrive::balanceAngleFile()
+{
+    const char* home = std::getenv("HOME");
+    return std::string(home ? home : "/home/viking") + "/hunker_config/balance_angle";
+}
+
+void BalanceDrive::loadBalanceAngle()
+{
+    const std::string path = balanceAngleFile();
+    FILE* f = std::fopen(path.c_str(), "r");
+    if (!f)
+    {
+        g_myRobotNode->writeLog("Balance point: no %s, using default %.2f°", path.c_str(),
+                                kDefaultBalanceAngle * kRadToDeg);
+        return;
+    }
+    double deg = 0.0;
+    const int n = std::fscanf(f, "%lf", &deg);
+    std::fclose(f);
+    const double rad = deg / kRadToDeg;
+    if (n != 1 || !std::isfinite(rad) || rad < kBalanceAngleMin || rad > kBalanceAngleMax)
+    {
+        g_myRobotNode->writeLog("Balance point: %s unreadable or out of range, using default %.2f°",
+                                path.c_str(), kDefaultBalanceAngle * kRadToDeg);
+        return;
+    }
+    m_balanceAngle = m_balanceTarget = rad;
+    g_myRobotNode->writeLog("Balance point: %.2f° (from %s)", deg, path.c_str());
+}
+
+void BalanceDrive::startCalibration()
+{
+    m_calActive = true;
+    m_calSum = 0.0;
+    m_calSamples = 0;
+    g_myRobotNode->writeLog("Calibration STARTED: hands off, %.0f s (current balance point %.2f°)",
+                            kCalSeconds, m_balanceAngle * kRadToDeg);
+    g_myRobotNode->requestRumble(1);
+}
+
+void BalanceDrive::finishCalibration()
+{
+    m_calActive = false;
+    const double measured = m_calSum / static_cast<double>(m_calSamples);
+    const double change = measured - m_balanceTarget;
+    if (std::fabs(change) > kCalMaxChange)
+    {
+        g_myRobotNode->writeLog("Calibration REJECTED: measured %.2f° is %.1f° from %.2f° (limit %.0f°)",
+                                measured * kRadToDeg, change * kRadToDeg, m_balanceTarget * kRadToDeg,
+                                kCalMaxChange * kRadToDeg);
+        g_myRobotNode->requestRumble(3);
+        return;
+    }
+    m_balanceTarget = measured;   // slewed in by periodic()
+    g_myRobotNode->writeLog("Calibration DONE: balance point %.2f° -> %.2f° (%+.2f°), saving",
+                            m_balanceAngle * kRadToDeg, measured * kRadToDeg, change * kRadToDeg);
+    g_myRobotNode->requestRumble(2);
+
+    // Save from a background thread: the control thread must never touch the SD card.
+    const double deg = measured * kRadToDeg;
+    std::thread([deg]() {
+        const std::string path = balanceAngleFile();
+        const std::string dir = path.substr(0, path.rfind('/'));
+        mkdir(dir.c_str(), 0755);
+        const std::string tmp = path + ".tmp";
+        if (FILE* f = std::fopen(tmp.c_str(), "w"))
+        {
+            std::fprintf(f, "%.3f\n# balance point, degrees (IMU tilt); written by the Menu calibration\n", deg);
+            std::fflush(f);
+            fsync(fileno(f));
+            std::fclose(f);
+            std::rename(tmp.c_str(), path.c_str());
+        }
+    }).detach();
 }

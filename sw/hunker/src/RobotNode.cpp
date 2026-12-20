@@ -154,8 +154,9 @@ void RobotNode::init()
         m_isRobotEmergencyStopped = false;
 
         m_myGpio.initEnableAndFaultLED();
-        m_runLogger.setHeader(BalanceDrive::describeConfig());
         m_robot.init();
+        m_robot.m_myBalanceDrive.loadBalanceAngle();
+        m_runLogger.setHeader(m_robot.m_myBalanceDrive.describeConfig());
         m_linkProbe.start();
 
         m_last_joy_msg_time = m_last_imu_msg_time = std::chrono::steady_clock::now() - std::chrono::seconds(10);
@@ -333,8 +334,16 @@ void RobotNode::safetyFunction()
 
         checkRobotEnableDisable();
 
-        rumble = m_rumbleRequested;
-        m_rumbleRequested = false;
+        // Rumble pattern: on for one 250 ms tick, off for the next, per queued pulse.
+        if (m_rumbleOn)
+        {
+            rumble = true;            // turn it off this tick
+        }
+        else if (m_rumblePulses > 0)
+        {
+            --m_rumblePulses;
+            rumble = true;            // turn it on this tick
+        }
     }
     catch (const std::exception &e)
     {
@@ -348,7 +357,8 @@ void RobotNode::safetyFunction()
     // DDS publish outside the lock, so the control thread never waits on it.
     if (rumble)
     {
-        sendXboxRumble();
+        m_rumbleOn = !m_rumbleOn;
+        sendXboxRumble(m_rumbleOn ? 0.5 : 0.0);
     }
 }
 
@@ -460,7 +470,7 @@ void RobotNode::checkRobotEnableDisable()
         {
             // enableRobot() would refuse anyway; say so instead of "Robot ENABLED".
             writeLog("Not enabling: EMERGENCY STOPPED (restart the program to clear)");
-            m_rumbleRequested = true;
+            requestRumble();
         }
         else if (!isRobotEnabled())
         {
@@ -474,7 +484,7 @@ void RobotNode::checkRobotEnableDisable()
             else if (!areAllJoysticksInDeadzone())
             {
                 writeLog("Not enabling: sticks not centred");
-                m_rumbleRequested = true;   // published by safetyFunction() after unlocking
+                requestRumble();   // played by safetyFunction() after unlocking
             }
             else
             {
@@ -695,9 +705,8 @@ void RobotNode::imu_callback(const sensor_msgs::msg::Imu::SharedPtr msg)
     m_imu_angular_velocity[IMU_AXES::Z] = msg->angular_velocity.z;
 }
 
-void RobotNode::sendXboxRumble()
+void RobotNode::sendXboxRumble(double vibe_intensity)
 {
-    double vibe_intensity = 0.5; // Vibration intensity (0.0 to 1.0)
 
     // Left rumble
     sensor_msgs::msg::JoyFeedback feedback_msg_left;
