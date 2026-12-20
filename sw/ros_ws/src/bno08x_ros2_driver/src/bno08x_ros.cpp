@@ -1,3 +1,8 @@
+#include <chrono>
+#include <thread>
+#include <cstdio>
+#include <cstdlib>
+#include <unistd.h>
 #include "bno08x_ros2_driver/bno08x_ros.hpp"
 #include "bno08x_ros2_driver/i2c_interface.hpp"
 #include "bno08x_ros2_driver/uart_interface.hpp"
@@ -193,14 +198,42 @@ void BNO08x_ROS::init_sensor()
         throw std::runtime_error("BNO08x initialization failed");
     }
 
+    uint8_t cal = 0;
+    if (sh2_getCalConfig(&cal) == SH2_OK)
+    {
+        RCLCPP_INFO(this->get_logger(), "BNO085 dynamic calibration enabled for: accel %s, gyro %s, mag %s, planar %s",
+                    (cal & SH2_CAL_ACCEL) ? "yes" : "no", (cal & SH2_CAL_GYRO) ? "yes" : "no",
+                    (cal & SH2_CAL_MAG) ? "yes" : "no", (cal & SH2_CAL_PLANAR) ? "yes" : "no");
+    }
+
+    // One-shot: if ~/hunker_config/bno_clear_dcd exists, wipe the sensor's stored dynamic
+    // calibration (DCD) back to factory, then delete the flag. Added 2026-12-20: the stored
+    // calibration was suspected of the 1.36x accel error and ~1 % gyro cross-axis leak.
+    const char* home = std::getenv("HOME");
+    const std::string flag = std::string(home ? home : "/home/viking") + "/hunker_config/bno_clear_dcd";
+    if (access(flag.c_str(), F_OK) == 0)
+    {
+        std::remove(flag.c_str());   // first, so a failure can't make it repeat on every start
+        const int rc = sh2_clearDcdAndReset();
+        RCLCPP_WARN(this->get_logger(), "BNO085: stored calibration CLEARED (sh2_clearDcdAndReset rc=%d); sensor resets to factory calibration", rc);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+
     enable_reports();
 }
+
+// Orientation report: GAME rotation vector = gyro + accelerometer, no magnetometer.
+// Changed 2026-12-20 from SH2_ROTATION_VECTOR: with the magnetometer (next to the motors and
+// battery cables) the fused "up" was off by 1-2.5 deg for 2-3 s after every quick turn, and
+// 2-4 deg while balancing (tools/imu_up_check.py); that drove the robot backwards. Yaw in
+// this report drifts slowly; the robot's heading is integrated from the gyro anyway.
+static constexpr sh2_SensorId_t kOrientationReport = SH2_GAME_ROTATION_VECTOR;
 
 bool BNO08x_ROS::enable_reports()
 {
     const uint32_t interval_us = 1000000 / this->imu_rate_;   // Hz to us
     bool ok = true;
-    if (!this->bno08x_->enable_report(SH2_ROTATION_VECTOR, interval_us))
+    if (!this->bno08x_->enable_report(kOrientationReport, interval_us))
     {
         RCLCPP_ERROR(this->get_logger(), "Failed to enable rotation vector sensor");
         ok = false;
@@ -242,11 +275,11 @@ void BNO08x_ROS::sensor_callback(void *cookie, sh2_SensorValue_t *sensor_value)
     DEBUG_LOG("Sensor Callback");
     switch (sensor_value->sensorId)
     {
-    case SH2_ROTATION_VECTOR:
-        this->imu_msg_.orientation.x = sensor_value->un.rotationVector.i;
-        this->imu_msg_.orientation.y = sensor_value->un.rotationVector.j;
-        this->imu_msg_.orientation.z = sensor_value->un.rotationVector.k;
-        this->imu_msg_.orientation.w = sensor_value->un.rotationVector.real;
+    case kOrientationReport:
+        this->imu_msg_.orientation.x = sensor_value->un.gameRotationVector.i;
+        this->imu_msg_.orientation.y = sensor_value->un.gameRotationVector.j;
+        this->imu_msg_.orientation.z = sensor_value->un.gameRotationVector.k;
+        this->imu_msg_.orientation.w = sensor_value->un.gameRotationVector.real;
         imu_received_flag_ |= ROTATION_VECTOR_RECEIVED;
         break;
     case SH2_ACCELEROMETER:
@@ -269,11 +302,11 @@ void BNO08x_ROS::sensor_callback(void *cookie, sh2_SensorValue_t *sensor_value)
     // gyro and accel values. Waiting for one of each report capped /imu at the accelerometer's
     // rate (~70 Hz). Flags are never cleared: they only gate the first publish until every
     // field has real data.
-    if (sensor_value->sensorId == SH2_ROTATION_VECTOR)
+    if (sensor_value->sensorId == kOrientationReport)
     {
         last_data_time_ = std::chrono::steady_clock::now();   // watchdog: sensor is alive
     }
-    if (sensor_value->sensorId == SH2_ROTATION_VECTOR &&
+    if (sensor_value->sensorId == kOrientationReport &&
         imu_received_flag_ == (ROTATION_VECTOR_RECEIVED | ACCELEROMETER_RECEIVED | GYROSCOPE_RECEIVED))
     {
         this->imu_msg_.header.frame_id = this->frame_id_;
