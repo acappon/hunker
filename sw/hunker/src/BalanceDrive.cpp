@@ -250,8 +250,14 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
     addLeftControl += m_steer;
     addRightControl -= m_steer;
 
-    m_dutyR = std::clamp(-(balance_output + addRightControl), -kDutyLimit, kDutyLimit);
-    m_dutyL = std::clamp(balance_output + addLeftControl, -kDutyLimit, kDutyLimit);
+    // Per-wheel command in the "forward" sense, plus friction compensation in its direction.
+    const double fwdL = balance_output + addLeftControl;
+    const double fwdR = balance_output + addRightControl;
+    const double fricL = kFriction * std::tanh(fwdL / kFrictionWidth);
+    const double fricR = kFriction * std::tanh(fwdR / kFrictionWidth);
+
+    m_dutyR = std::clamp(-(fwdR + fricR), -kDutyLimit, kDutyLimit);
+    m_dutyL = std::clamp(fwdL + fricL, -kDutyLimit, kDutyLimit);
 }
 
 // Mean ground position from the encoder positions (motor rotations). Forward = left +,
@@ -419,9 +425,9 @@ std::string BalanceDrive::describeConfig() const
 {
     char buf[512];
     std::snprintf(buf, sizeof buf,
-                  "kP=%.3f duty/rad, kD=%.3f duty/(rad/s), kV=%.3f duty/(m/s), kX=%.3f duty/m (max %.2f), kHeadingP=%.3f duty/rad, kHeadingD=%.3f duty/(rad/s) (max %.2f), kBalanceAngle=%.4f rad (%.1f deg), "
+                  "kP=%.3f duty/rad, kD=%.3f duty/(rad/s), kV=%.3f duty/(m/s), kX=%.3f duty/m (max %.2f), kHeadingP=%.3f duty/rad, kHeadingD=%.3f duty/(rad/s) (max %.2f), kFriction=%.3f (width %.3f), kBalanceAngle=%.4f rad (%.1f deg), "
                   "kMaxOutput=%.3f, kDutyLimit=%.3f, kStartWindow=%.1f deg, kTiltCutoff=%.1f deg",
-                  kP, kD, kV, kX, kMaxPositionTerm, kHeadingP, kHeadingD, kMaxSteer, m_balanceAngle, m_balanceAngle * kRadToDeg, kMaxOutput, kDutyLimit,
+                  kP, kD, kV, kX, kMaxPositionTerm, kHeadingP, kHeadingD, kMaxSteer, kFriction, kFrictionWidth, m_balanceAngle, m_balanceAngle * kRadToDeg, kMaxOutput, kDutyLimit,
                   kStartWindow * kRadToDeg, kTiltCutoff * kRadToDeg);
     return buf;
 }

@@ -158,7 +158,15 @@ private:
     // Rough scale: 0.02 duty difference ≈ 0.2 m/s per wheel ≈ 50°/s of turn, so these are small.
     static constexpr double kHeadingP = 0.05;   // duty per rad (10° → 0.009)
     static constexpr double kHeadingD = 0.02;   // duty per rad/s
-    static constexpr double kMaxSteer = 0.03;   // was 0.15 (test 6: balanced 22 s, drift still slowly sped up)
+    static constexpr double kMaxSteer = 0.03;
+
+    // Friction (deadband) compensation, per wheel: + kFriction·tanh(cmd/kFrictionWidth) in the
+    // direction of that wheel's command. Measured 2026-12-20 after calibration: the wheels stay
+    // dead still while |duty| < ~0.015, the robot tips meanwhile, then lurches: a ~7.5 s
+    // stick-slip limit cycle of ~0.45 m. kFriction is kept below that breakaway so it can't
+    // overcompensate; tanh fades it in so it doesn't chatter around zero.
+    static constexpr double kFriction = 0.010;
+    static constexpr double kFrictionWidth = 0.004;   // was 0.15 (test 6: balanced 22 s, drift still slowly sped up)
 
     // Motor RPM → wheel m/s: 16T:80T belt (5:1), 8" (0.203 m) wheel.
     // Needs Position/Velocity Conversion Factor = 1.0 on both SPARKs (they were NaN until
