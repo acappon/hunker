@@ -15,6 +15,7 @@
 // Fetch over the tether:  scp 'viking@10.42.76.111:hunker_logs/*.csv' .
 
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -39,7 +40,11 @@ public:
         bool imuOk = false;        // fresh, valid IMU data
         double imuAgeMs = 0;
         double linkAgeMs = 0;      // controller link probe: time since last reply
-        double tiltDeg = 0, tiltRateDps = 0;   // raw IMU tilt (deck), its rate
+        double tiltDeg = 0, tiltRateDps = 0;   // tilt used for control (our filter), its rate
+        double tiltFusedDeg = NAN;             // BNO085 fused tilt, for comparison
+        double tiltAccelDeg = NAN;             // accelerometer direction alone, for comparison
+        double tiltAccCompDeg = NAN;           // accel direction minus wheel-derived acceleration
+        double aFwd = 0;                       // forward acceleration from the encoders, m/s²
         double errDeg = 0, errRateDps = 0;     // balance error (+ = tipped forward), its rate
         double pTerm = 0, dTerm = 0, bal = 0;  // PD terms and clamped balance output (duty)
         double dutyL = 0, dutyR = 0;           // commanded (right is inverted: − = forward)
@@ -54,6 +59,8 @@ public:
         long s0AgeL = -1, s0AgeR = -1;         // Status 0 age, ms
         double headingDeg = 0, yawRateDps = 0; // integrated IMU yaw (+ = left), its rate
         double steer = 0;                      // heading-hold duty (left +, right −)
+        double vTarget = 0;                    // driving: speed target, m/s
+        double headingRefDeg = 0;              // heading target (same zero as heading_deg)
         char event[96] = {};                   // non-empty on rows where something happened
     };
 

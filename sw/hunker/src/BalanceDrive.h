@@ -95,10 +95,64 @@ private:
     double m_headRef = 0.0;
     bool m_headRefValid = false;
     double m_steer = 0.0;                 // last steering duty (left +, right −)
+    double m_stickRight = 0.0, m_stickUp = 0.0;
+    double m_vTarget = 0.0;               // m/s, ramped
+    double m_aTarget = 0.0;               // m/s², jerk-limited
+    bool m_runaway = false;
+    double m_runawayTime = 0.0;           // s the speed error has been over kRunawaySpeed
+    double m_lastSpeed = 0.0;
+    double m_jTarget = 0.0;               // m/s³, this cycle
+    double m_leanFF = 0.0;                // rad, lean target from m_aTarget (+ = forward)
+    double m_headRefRate = 0.0;           // rad/s, rate the heading target is moving
+    bool m_reverse = false;
+    double m_fieldZero = 0.0;             // heading that counts as field "forward"
+    bool m_fieldZeroValid = false;
+    void resetDriveTargets();
     double m_xRef = 0.0;                  // m
     bool m_driving = false;               // last heartbeat enabled the SPARKs
 
     void logTilt();   // 10 lines/s, in every state
+
+    // ---- Tilt: our own complementary filter (2026-12-20) ----
+    // m_up = world "up" in the IMU frame. Each cycle it is rotated by the gyro (du/dt = u × ω)
+    // and pulled toward the accelerometer direction with time constant kTiltFilterTau.
+    // Why: the BNO085's fused orientation was off by 1-2.5° for 2-3 s after every quick turn
+    // (tools/imu_up_check.py, with and without the magnetometer), and by ~4° for several
+    // seconds while balancing, which drove the robot backward at 0.5 m/s while the raw
+    // accelerometer showed the real lean unchanged. Here the accel correction rate is ours and
+    // fixed. The accel direction is normalized, so its 1.36× scale error doesn't matter.
+    // Accel samples whose magnitude is more than kAccelGate off its slow average (bumps,
+    // hard acceleration) are not used for the correction.
+    void stepTiltFilter();          // once per cycle; called from update() and periodic()
+    bool filterTilt(double& tilt, double& rate) const;   // tilt = asin(u.x) as before
+    double m_up[3] = {1.0, 0.0, 0.0};
+    bool m_upValid = false;
+    bool m_tiltSteppedThisCycle = false;
+    double m_accelNormAvg = 0.0;    // slow average of |accel| (reads ~13.3, not 9.8)
+    std::chrono::steady_clock::time_point m_lastTiltTime{};
+public:
+    // IMU calibration, fitted 2026-12-20 by tools/gyro_fit.py from 7 min of hand moves
+    // (recording: kickstand turns, turns held at the balance angle, tips, rolls).
+    // Accelerometer: each axis reads too high by its own factor (|a| at rest was 13.1 with x
+    // up but 11.4 at the balance angle), so its DIRECTION was bent; divide per axis.
+    // Gyro: w_used = kGyroCorr · w_raw. Without it a ~110° turn at the balance angle left
+    // 11-16° of tilt error (gyro only); with it ~1° (held-out moves). This is what made the
+    // robot back up after turns. With the corrected accel, the old balance point 36.5°
+    // reads ~30.9°.
+    static constexpr double kAccelScale[3] = {1.335, 1.000, 1.078};
+    static constexpr double kGyroCorr[3][3] = {{+1.06666, -0.10171, +0.20422},
+                                               {+0.01332, +0.84408, -0.00770},
+                                               {-0.01051, -0.05825, +0.97856}};
+private:
+    static constexpr double kTiltFilterTau = 1.0;    // s (0.3 with axle-accel compensation fell over, 2026-12-20)
+    static constexpr double kAccelFwdTau = 0.05;     // s, smoothing of d/dt wheel speed
+    double m_aFwd = 0.0;            // m/s², forward acceleration from the wheel encoders
+    double m_vPrev = 0.0;
+    bool m_vPrevValid = false;
+    double m_accComp[3] = {1.0, 0.0, 0.0};   // compensated accel direction (≈ up)
+    bool m_accCompValid = false;
+    static constexpr double kAccelNormTau = 5.0;     // s
+    static constexpr double kAccelGate = 0.25;       // fraction of the average |accel|
     double m_dutyL = 0.0;
     double m_dutyR = 0.0;
 
@@ -151,6 +205,9 @@ private:
     static constexpr double kX = 0.12;
     static constexpr double kMaxPositionTerm = 0.05;
     static constexpr double kV = 0.25;
+    // Cap on the lean the speed + position terms may demand (their sum ≤ kP·this). 3° ≈ 0.08
+    // duty ≈ 0.5 m/s² of braking. Added 2026-12-20 after a 1 m backward runaway.
+    static constexpr double kMaxOuterLean = 3.0 * M_PI / 180.0;
 
     // Heading hold (yaw), from the integrated IMU yaw rate, not the wheels (they slip on dirt
     // and sand). Steering duty s = kHeadingP·(heading − start heading) + kHeadingD·yaw rate,
@@ -158,7 +215,43 @@ private:
     // Rough scale: 0.02 duty difference ≈ 0.2 m/s per wheel ≈ 50°/s of turn, so these are small.
     static constexpr double kHeadingP = 0.05;   // duty per rad (10° → 0.009)
     static constexpr double kHeadingD = 0.02;   // duty per rad/s
-    static constexpr double kMaxSteer = 0.03;
+    static constexpr double kMaxSteer = 0.05;   // was 0.03 before driving (2026-12-20)
+
+public:
+    // ---- Driving (right stick, field-relative), 2026-12-20 ----
+    // The stick moves the TARGETS (speed, position, heading); the balance loops lean the robot
+    // to follow. Never raw duty. Stick direction = desired direction over the ground (up =
+    // field forward, set with View); deflection = speed. Within ±90° of the current heading →
+    // drive forward while turning toward it (slower while far off: cos of the angle); beyond →
+    // drive backward with the rear toward it. Hysteresis: reverse beyond 100°, forward below 80°.
+    // Speed target is acceleration-limited (so a reversal first slows to a stop); the position
+    // target integrates it; the heading target turns at most kTurnRateMax. Stick released →
+    // speed target ramps to 0 and the robot holds where it stopped.
+    void setDriveStick(double right, double up);   // -1..1, + = right / + = up (away from the driver)
+    void setFieldForward();                        // View: current heading = field forward
+
+    // Runaway guard (2026-12-20, after running backward into a wall at 1.2 m/s): true once the
+    // mean wheel speed has been more than kRunawaySpeed off the speed target for kRunawayTime.
+    // Robot then stops balancing: in a backward runaway the body leans back, so with the
+    // motors off it drops onto the kickstand instead of driving on.
+    bool runawayDetected() const { return m_runaway; }
+    double lastSpeed() const { return m_lastSpeed; }
+    double lastSpeedTarget() const { return m_vTarget; }
+    static constexpr double kRunawaySpeed = 0.6;   // m/s
+    static constexpr double kRunawayTime = 0.2;    // s
+    static constexpr double kStickDeadzone = 0.15;
+    static constexpr double kMaxDriveSpeed = 0.5;              // m/s at full stick
+    static constexpr double kDriveAccel = 0.5;                 // m/s² on the speed target (lean ≤ 2.9°)
+    static constexpr double kDriveJerk = 2.0;                  // m/s³: full accel in 0.25 s
+    static constexpr double kDriveTau = 0.5;                   // s, speed target approach
+    static constexpr double kMaxPosLead = 0.15;                // m, position target vs robot while driving
+    static constexpr double kTurnRateMax = 60.0 * M_PI / 180.0; // rad/s on the heading target
+    static constexpr double kSwitchToReverse = 100.0 * M_PI / 180.0;
+    static constexpr double kSwitchToForward = 80.0 * M_PI / 180.0;
+    // Feed-forwards so following a moving target doesn't need a big error:
+    static constexpr double kSpeedFF = 0.075;   // duty per m/s of target speed (motor back-EMF)
+    static constexpr double kYawFF = 0.017;     // steer duty per rad/s of target turn rate
+private:
 
     // Friction (deadband) compensation, per wheel: + kFriction·tanh(cmd/kFrictionWidth) in the
     // direction of that wheel's command. Measured 2026-12-20 after calibration: the wheels stay

@@ -218,14 +218,14 @@ static void writeRow(FILE* f, const RunLogger::Row& r)
                  "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,"
                  "%d,%.3f,%.3f,%.3f,%.3f,"
                  "%.2f,%.2f,%.2f,%.2f,%u,%u,"
-                 "%u,%u,%u,%u,%ld,%ld,%.2f,%.2f,%.4f,\"%s\"\n",
+                 "%u,%u,%u,%u,%ld,%ld,%.2f,%.2f,%.4f,%.3f,%.2f,%.2f,%.2f,%.2f,%.3f,\"%s\"\n",
                  r.t, r.loopDtMs, r.state, r.enabled, r.drive, r.imuOk, r.imuAgeMs, r.linkAgeMs,
                  r.tiltDeg, r.tiltRateDps, r.errDeg, r.errRateDps,
                  r.pTerm, r.dTerm, r.bal, r.dutyL, r.dutyR, r.applL, r.applR,
                  r.speedOk, r.vL, r.vR, r.posL, r.posR,
                  r.curL, r.curR, r.busVL, r.busVR, r.tempL, r.tempR,
                  r.faultsL, r.faultsR, r.warnL, r.warnR, r.s0AgeL, r.s0AgeR,
-                 r.headingDeg, r.yawRateDps, r.steer, ev);
+                 r.headingDeg, r.yawRateDps, r.steer, r.vTarget, r.headingRefDeg, r.tiltFusedDeg, r.tiltAccelDeg, r.tiltAccCompDeg, r.aFwd, ev);
 }
 
 static const char* kColumns =
@@ -234,7 +234,7 @@ static const char* kColumns =
     "p_term,d_term,bal,duty_L,duty_R,applied_L,applied_R,"
     "speed_ok,v_L_mps,v_R_mps,pos_L_rot,pos_R_rot,"
     "cur_L_A,cur_R_A,bus_L_V,bus_R_V,temp_L_C,temp_R_C,"
-    "faults_L,faults_R,warn_L,warn_R,s0_age_L_ms,s0_age_R_ms,heading_deg,yaw_rate_dps,steer,event\n";
+    "faults_L,faults_R,warn_L,warn_R,s0_age_L_ms,s0_age_R_ms,heading_deg,yaw_rate_dps,steer,v_target,heading_ref_deg,tilt_fused_deg,tilt_accel_deg,tilt_acc_comp_deg,a_fwd_mps2,event\n";
 
 void RunLogger::writerLoop()
 {

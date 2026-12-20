@@ -119,6 +119,12 @@ void Robot::periodic()
     const bool pressedY = g_myRobotNode->takeButtonPress(RobotNode::JOY_Y);
     const bool pressedA = g_myRobotNode->takeButtonPress(RobotNode::JOY_A);
     const bool pressedMenu = g_myRobotNode->takeButtonPress(RobotNode::JOY_START);   // Menu (☰)
+    const bool pressedView = g_myRobotNode->takeButtonPress(RobotNode::JOY_BACK);    // View (⧉)
+
+    if (pressedView)
+    {
+        m_myBalanceDrive.setFieldForward();   // works in any state
+    }
 
     if (pressedMenu)
     {
@@ -201,6 +207,12 @@ void Robot::periodic()
                                         tiltError * kRadToDeg, BalanceDrive::kTiltCutoff * kRadToDeg);
                 stopBalancing();
             }
+            else if (m_myBalanceDrive.runawayDetected())
+            {
+                g_myRobotNode->writeLog("BALANCING stopped: RUNAWAY, wheel speed %.2f m/s vs target %.2f m/s",
+                                        m_myBalanceDrive.lastSpeed(), m_myBalanceDrive.lastSpeedTarget());
+                stopBalancing();
+            }
             else if (!isBalancingPossible())
             {
                 g_myRobotNode->writeLog("BALANCING stopped: balancing not possible");
@@ -219,55 +231,19 @@ void Robot::balancingPeriodic()
 {
     m_myBalanceDrive.setEnable(true);
 
-    double power_R = 0.0; // Range -1.0 to 1.0, joystick contribution only
-    double power_L = 0.0;
+    // Right stick = field-relative driving (2026-12-20). The stick only moves the targets
+    // (speed / position / heading) inside BalanceDrive; never raw duty.
+    // /joy axes from joy_node: up = +1 on the Y axes; the X axes are + to the LEFT
+    // (joy_node negates SDL's +right), hence the minus. Checked by hand on 2026-12-20.
+    // OFF since 2026-12-20: after a turn the gyro's ~1 % cross-axis error biases the tilt
+    // estimate 3-4° "forward" and the robot ran backward into a wall (twice). Back on once
+    // the gyro alignment is calibrated.
+    constexpr bool kStickDriving = false;
+    const double right = -g_myRobotNode->m_joy_axes[RobotNode::RJOY_LEFT_RIGHT];
+    const double up = g_myRobotNode->m_joy_axes[RobotNode::RJOY_FWD_BACK];
+    m_myBalanceDrive.setDriveStick(kStickDriving ? right : 0.0, kStickDriving ? up : 0.0);
 
-    double joyLeft_FB  = g_myRobotNode->m_joy_axes[RobotNode::LJOY_FWD_BACK];
-    double joyRight_FB = g_myRobotNode->m_joy_axes[RobotNode::RJOY_FWD_BACK];
-    double joyRight_LR = g_myRobotNode->m_joy_axes[RobotNode::RJOY_LEFT_RIGHT];
-
-    if (m_driveType == TANK_ROBOT_FRAME)
-    {
-        power_R += joyRight_FB;
-        power_L += joyLeft_FB;
-    }
-    else if (m_driveType == ARCADE_ROBOT_FRAME)
-    {
-        power_R += joyRight_FB + joyRight_LR;
-        power_L += joyRight_FB - joyRight_LR;
-    }
-    else if (m_driveType == ARCADE_FIELD_FRAME)
-    {
-        const double joystickWeight = 0.2;
-        power_R += joyRight_FB * joystickWeight + joyRight_LR * joystickWeight;
-        power_L += joyRight_FB * joystickWeight - joyRight_LR * joystickWeight;
-
-        g_myRobotNode->writeLog("Field frame driving not yet implemented");
-        g_myRobotNode->emergencyStop();
-    }
-    else
-    {
-        g_myRobotNode->writeLog("Unknown drive type %d", m_driveType);
-        g_myRobotNode->emergencyStop();
-    }
-
-    // NOTE: Motor inversion is handled inside BalanceDrive::update().
-    // Do NOT invert power_L here — pass raw joystick intent to update().
-
-    // Clamp joystick contribution before passing to update()
-    if (power_L >  1.0) power_L =  1.0;
-    if (power_L < -1.0) power_L = -1.0;
-    if (power_R >  1.0) power_R =  1.0;
-    if (power_R < -1.0) power_R = -1.0;
-
-    // Joystick weight. 0 for the first balance tests: the balance term drives the wheels alone.
-    // Before raising it: check the stick sign (does LY/RY read + when pushed forward?) and
-    // consider steering by shifting the balance angle (lean) instead of adding raw duty.
-    constexpr double kJoystickScale = 0.0;
-    power_L *= kJoystickScale;
-    power_R *= kJoystickScale;
-
-    m_myBalanceDrive.update(power_L, power_R);
+    m_myBalanceDrive.update(0.0, 0.0);
 }
 
 void Robot::airbornePeriodic()

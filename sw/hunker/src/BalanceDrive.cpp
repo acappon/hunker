@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <pthread.h>
+#include <sched.h>
 #include <sys/stat.h>
 
 static constexpr double kRadToDeg = 180.0 / M_PI;
@@ -130,7 +132,7 @@ static bool imuYawRate(double& yawRate)
 bool BalanceDrive::getTiltError(double& error, double& rate) const
 {
     double tilt = 0.0;
-    if (!imuTilt(tilt, rate) || !g_myRobotNode->isImuFresh(0.1))
+    if (!filterTilt(tilt, rate) || !g_myRobotNode->isImuFresh(0.1))
     {
         error = rate = 0.0;
         return false;
@@ -142,17 +144,138 @@ bool BalanceDrive::getTiltError(double& error, double& rate) const
     return true;
 }
 
+// IMU calibration (2026-12-20, tools/gyro_fit.py on 7 min of hand moves, held-out check:
+// error after a ~110° turn at the balance angle 7-9° -> ~1°). See BalanceDrive.h.
+static void correctedAccel(double out[3])
+{
+    using A = RobotNode::IMU_AXES;
+    const auto& a = g_myRobotNode->m_imu_linear_acceleration;
+    out[0] = a[A::X] / BalanceDrive::kAccelScale[0];
+    out[1] = a[A::Y] / BalanceDrive::kAccelScale[1];
+    out[2] = a[A::Z] / BalanceDrive::kAccelScale[2];
+}
+
+static void correctedGyro(double out[3])
+{
+    using A = RobotNode::IMU_AXES;
+    const auto& w = g_myRobotNode->m_imu_angular_velocity;
+    const double r[3] = {w[A::X], w[A::Y], w[A::Z]};
+    for (int i = 0; i < 3; ++i)
+    {
+        out[i] = BalanceDrive::kGyroCorr[i][0] * r[0] + BalanceDrive::kGyroCorr[i][1] * r[1] +
+                 BalanceDrive::kGyroCorr[i][2] * r[2];
+    }
+}
+
+// Tilt from the (scale-corrected) accelerometer direction alone. Includes every linear
+// acceleration: for logging and comparison only.
+static double accelDirTilt()
+{
+    double a[3];
+    correctedAccel(a);
+    const double n = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+    return n > 1.0 ? std::asin(std::clamp(a[0] / n, -1.0, 1.0)) : NAN;
+}
+
+void BalanceDrive::stepTiltFilter()
+{
+    if (m_tiltSteppedThisCycle)
+    {
+        return;
+    }
+    m_tiltSteppedThisCycle = true;
+
+    const auto t = std::chrono::steady_clock::now();
+    const double dt = std::min(std::chrono::duration<double>(t - m_lastTiltTime).count(), 0.02);
+    m_lastTiltTime = t;
+
+    double a[3], w[3];
+    correctedAccel(a);
+    correctedGyro(w);
+    const double an = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+    if (!g_myRobotNode->isImuFresh(0.1) || !(an > 1.0) || !std::isfinite(an) ||
+        !std::isfinite(w[0] + w[1] + w[2]))
+    {
+        m_upValid = false;   // next good sample restarts from the accelerometer
+        return;
+    }
+    const double am[3] = {a[0] / an, a[1] / an, a[2] / an};
+
+    if (!m_upValid)
+    {
+        for (int i = 0; i < 3; ++i)
+        {
+            m_up[i] = am[i];
+        }
+        m_accelNormAvg = an;
+        m_upValid = true;
+        return;
+    }
+
+    // Gyro: a world-fixed vector seen from the body turns as du/dt = u × ω.
+    double* u = m_up;
+    const double c[3] = {u[1] * w[2] - u[2] * w[1],
+                         u[2] * w[0] - u[0] * w[2],
+                         u[0] * w[1] - u[1] * w[0]};
+    for (int i = 0; i < 3; ++i)
+    {
+        u[i] += c[i] * dt;
+    }
+
+    // Accelerometer: pull toward its direction unless this sample is a bump / free fall.
+    // (Subtracting the AXLE acceleration was tried on 2026-12-20 and made it fall within 2 s:
+    // the IMU sits high on the body, which stays fairly still while the axle darts ±5 m/s²
+    // under it. Don't.)
+    m_accelNormAvg += (an - m_accelNormAvg) * (dt / kAccelNormTau);
+    if (std::fabs(an - m_accelNormAvg) < kAccelGate * m_accelNormAvg)
+    {
+        const double k = dt / kTiltFilterTau;
+        for (int i = 0; i < 3; ++i)
+        {
+            u[i] += k * (am[i] - u[i]);
+        }
+    }
+
+    const double n = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+    if (!(n > 0.5) || !std::isfinite(n))
+    {
+        m_upValid = false;
+        return;
+    }
+    for (int i = 0; i < 3; ++i)
+    {
+        u[i] /= n;
+    }
+}
+
+// Same definitions as imuTilt(), from the filter's up vector instead of the BNO's quaternion.
+bool BalanceDrive::filterTilt(double& tilt, double& tiltRate) const
+{
+    if (!m_upValid)
+    {
+        return false;
+    }
+    double w[3];
+    correctedGyro(w);
+    const double ux = m_up[0], uy = m_up[1], uz = m_up[2];
+    tilt = std::asin(std::clamp(ux, -1.0, 1.0));
+    tiltRate = (uy * w[2] - uz * w[1]) / std::max(std::sqrt(1.0 - ux * ux), 1e-3);
+    return std::isfinite(tilt) && std::isfinite(tiltRate);
+}
+
 // addLeftControl and addRightControl are joystick offsets in range -1.0 to 1.0, as raw
 // driver intent (+ = that side forward). Motor inversion (right motor) is applied here.
 void BalanceDrive::update(double addLeftControl, double addRightControl)
 {
     m_updatedThisCycle = true;
+    stepTiltFilter();
 
     if (!m_isEnabled)
     {
         m_dutyL = m_dutyR = 0.0;
         m_balanceOutput = m_pTerm = m_dTerm = m_vTerm = m_xTerm = m_steer = 0.0;
         m_xRefValid = m_headRefValid = false;
+        resetDriveTargets();
         return;
     }
 
@@ -166,7 +289,7 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
         double rawTilt = 0.0, rawRate = 0.0, vl = 0.0, vr = 0.0;
         const bool spd = getWheelSpeeds(vl, vr);
         const double v = 0.5 * (vl + vr);
-        if (!tiltOk || !imuTilt(rawTilt, rawRate))
+        if (!tiltOk || !filterTilt(rawTilt, rawRate))
         {
             m_calActive = false;
             g_myRobotNode->writeLog("Calibration ABORTED: no IMU data");
@@ -189,27 +312,109 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
         }
     }
 
-    m_pTerm = kP * tilt_error;
-    m_dTerm = kD * tilt_rate;
-    double vL = 0.0, vR = 0.0;
-    m_vTerm = getWheelSpeeds(vL, vR) ? kV * 0.5 * (vL + vR) : 0.0;   // 0 if encoders stale
 
-    // Position hold: reference = where the wheels were when balancing started.
+    constexpr double dt = 0.005;   // control period
+
+    // Latch the references when balancing starts.
     double x = 0.0;
-    if (getGroundPosition(x))
+    const bool xOk = getGroundPosition(x);
+    if (xOk && !m_xRefValid)
     {
-        if (!m_xRefValid)
-        {
-            m_xRef = x;
-            m_xRefValid = true;
-        }
-        m_xTerm = std::clamp(kX * (x - m_xRef), -kMaxPositionTerm, kMaxPositionTerm);
+        m_xRef = x;
+        m_xRefValid = true;
     }
-    else
+    if (m_headingValid && !m_headRefValid)
     {
-        m_xTerm = 0.0;
+        m_headRef = m_heading;
+        m_headRefValid = true;
+        if (!m_fieldZeroValid)
+        {
+            m_fieldZero = m_heading;
+            m_fieldZeroValid = true;
+            g_myRobotNode->writeLog("Field forward = the way the robot faces now (press View to set it)");
+        }
     }
 
+    // Driving: the right stick moves the speed, position and heading targets.
+    double vDesired = 0.0;
+    m_headRefRate = 0.0;
+    const double mag = std::min(1.0, std::hypot(m_stickRight, m_stickUp));
+    if (m_headingValid && m_headRefValid && mag > kStickDeadzone)
+    {
+        auto wrap = [](double a) { return std::remainder(a, 2.0 * M_PI); };
+        const double stickDir = std::atan2(-m_stickRight, m_stickUp);   // field frame, + = left
+        const double h = m_heading - m_fieldZero;                       // field heading
+        const double off = std::fabs(wrap(stickDir - h));
+        if (!m_reverse && off > kSwitchToReverse)
+        {
+            m_reverse = true;
+        }
+        else if (m_reverse && off < kSwitchToForward)
+        {
+            m_reverse = false;
+        }
+        const double travelDir = m_reverse ? stickDir + M_PI : stickDir;   // direction the nose points
+        const double s = (mag - kStickDeadzone) / (1.0 - kStickDeadzone);
+        const double align = std::max(0.0, std::cos(wrap(travelDir - h)));
+        vDesired = (m_reverse ? -1.0 : 1.0) * kMaxDriveSpeed * s * align;
+
+        // Heading target turns toward travelDir, rate-limited.
+        const double goal = m_headRef + wrap(m_fieldZero + travelDir - m_headRef);
+        const double step = std::clamp(goal - m_headRef, -kTurnRateMax * dt, kTurnRateMax * dt);
+        m_headRef += step;
+        m_headRefRate = step / dt;
+    }
+    // Speed target: acceleration ~ speed error (time constant kDriveTau), limited to
+    // kDriveAccel, and the acceleration itself changes at most kDriveJerk (so the lean
+    // target below ramps instead of stepping).
+    {
+        const double aWanted = std::clamp((vDesired - m_vTarget) / kDriveTau, -kDriveAccel, kDriveAccel);
+        const double aOld = m_aTarget;
+        m_aTarget += std::clamp(aWanted - m_aTarget, -kDriveJerk * dt, kDriveJerk * dt);
+        m_jTarget = (m_aTarget - aOld) / dt;
+        m_vTarget += m_aTarget * dt;
+        if (std::fabs(m_vTarget) < 1e-4 && std::fabs(m_aTarget) < 1e-3 && vDesired == 0.0)
+        {
+            m_vTarget = m_aTarget = 0.0;   // settle exactly
+        }
+    }
+    m_xRef += m_vTarget * dt;
+    // The moving position target may lead or trail the robot by at most kMaxPosLead, so it
+    // can't pile on while the robot is still getting going (run 14:37: it backed up).
+    if (xOk && (vDesired != 0.0 || m_vTarget != 0.0))
+    {
+        m_xRef = std::clamp(m_xRef, x - kMaxPosLead, x + kMaxPosLead);
+    }
+
+    // Lean feed-forward: accelerating at a needs a forward lean of a/g (err + = forward),
+    // and changing it needs a lean rate of jerk/g. Without these the target acceleration
+    // shows up as error and the outer terms push the wheels backward.
+    constexpr double g = 9.81;
+    m_leanFF = std::atan(m_aTarget / g);
+    m_pTerm = kP * (tilt_error - m_leanFF);
+    m_dTerm = kD * (tilt_rate - m_jTarget / g);
+
+    double vL = 0.0, vR = 0.0;
+    const bool spdOk = getWheelSpeeds(vL, vR);
+    const double vRaw = spdOk ? kV * (0.5 * (vL + vR) - m_vTarget) : 0.0;   // 0 if encoders stale
+    if (spdOk)
+    {
+        m_lastSpeed = 0.5 * (vL + vR);
+        m_runawayTime = (std::fabs(m_lastSpeed - m_vTarget) > kRunawaySpeed) ? m_runawayTime + dt : 0.0;
+        m_runaway = m_runawayTime >= kRunawayTime;
+    }
+    const double xRaw = xOk ? std::clamp(kX * (x - m_xRef), -kMaxPositionTerm, kMaxPositionTerm) : 0.0;
+
+    // The speed and position terms act through the lean: their sum is the same as asking the
+    // angle loop for an extra lean of -(sum)/kP. That demand is capped at ±kMaxOuterLean so a
+    // speed error can't keep asking for more lean, which it gets by driving the wheels the
+    // other way, which grows the speed error (run 15:17, 2026-12-20: after a turn it ran
+    // backward at 0.7 m/s for 1 m, V+X = -0.20 vs P = +0.11). Same controller below the cap.
+    const double outer = vRaw + xRaw;
+    const double outerCapped = std::clamp(outer, -kP * kMaxOuterLean, kP * kMaxOuterLean);
+    const double share = (outer != 0.0) ? outerCapped / outer : 1.0;
+    m_vTerm = vRaw * share + kSpeedFF * m_vTarget;
+    m_xTerm = xRaw * share;
     double balance_output = std::clamp(m_pTerm + m_dTerm + m_vTerm + m_xTerm, -kMaxOutput, kMaxOutput);
 
     // No fresh, valid IMU data, or tilted past the cutoff: never balance on it.
@@ -233,14 +438,12 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
     // Heading hold: heading = integrated IMU yaw rate (see periodic()); reference latched
     // when balancing starts. Turned left (heading +) -> left wheel faster, right slower.
     // Differential only, so it doesn't change the balance push.
-    if (m_headingValid)
+    if (m_headingValid && m_headRefValid)
     {
-        if (!m_headRefValid)
-        {
-            m_headRef = m_heading;
-            m_headRefValid = true;
-        }
-        m_steer = std::clamp(kHeadingP * (m_heading - m_headRef) + kHeadingD * m_yawRate,
+        // P + D on the heading error, plus feed-forward for the commanded turn rate
+        // (turn left = rate + = right wheel faster = steer −).
+        m_steer = std::clamp(kHeadingP * (m_heading - m_headRef) + kHeadingD * (m_yawRate - m_headRefRate)
+                                 - kYawFF * m_headRefRate,
                              -kMaxSteer, kMaxSteer);
     }
     else
@@ -311,15 +514,19 @@ void BalanceDrive::logTilt()
     nextLog = now + std::chrono::milliseconds(100);
 
     double tilt = 0.0, tilt_rate = 0.0;
-    if (!imuTilt(tilt, tilt_rate) || !g_myRobotNode->isImuFresh(0.1))
+    if (!filterTilt(tilt, tilt_rate) || !g_myRobotNode->isImuFresh(0.1))
     {
         g_myRobotNode->writeLog("BalanceDrive: tilt unknown (no fresh IMU data)");
         return;
     }
-    // tilt and accel-tilt should agree when the robot is still; a sign or axis mismatch
-    // shows up here first.
-    const double accelTilt = std::asin(std::clamp(
-        g_myRobotNode->m_imu_linear_acceleration[RobotNode::IMU_AXES::X] / 9.80665, -1.0, 1.0));
+    // Filter tilt vs the BNO085's fused tilt vs the raw accel direction: they should agree
+    // when the robot is still.
+    double fusedTilt = 0.0, fusedRate = 0.0;
+    if (!imuTilt(fusedTilt, fusedRate))
+    {
+        fusedTilt = NAN;
+    }
+    const double accelTilt = accelDirTilt();
     double vL = 0.0, vR = 0.0;
     const bool speedOk = getWheelSpeeds(vL, vR);
     char speeds[64];
@@ -327,8 +534,8 @@ void BalanceDrive::logTilt()
         std::snprintf(speeds, sizeof speeds, "vL=%+.2f vR=%+.2f m/s", vL, vR);
     else
         std::snprintf(speeds, sizeof speeds, "wheel speed unknown");
-    g_myRobotNode->writeLog("BalanceDrive: tilt=%.1f° rate=%.1f°/s accelTilt=%.1f° err=%.1f° bal=%.3f L=%.3f R=%.3f %s hdg=%+.1f° yaw=%+.1f°/s",
-                            tilt * kRadToDeg, tilt_rate * kRadToDeg, accelTilt * kRadToDeg,
+    g_myRobotNode->writeLog("BalanceDrive: tilt=%.1f° rate=%.1f°/s fused=%.1f° accelTilt=%.1f° err=%.1f° bal=%.3f L=%.3f R=%.3f %s hdg=%+.1f° yaw=%+.1f°/s",
+                            tilt * kRadToDeg, tilt_rate * kRadToDeg, fusedTilt * kRadToDeg, accelTilt * kRadToDeg,
                             (m_balanceAngle - tilt) * kRadToDeg, m_balanceOutput, m_dutyL, m_dutyR, speeds,
                             m_heading * kRadToDeg, m_yawRate * kRadToDeg);
 }
@@ -341,6 +548,7 @@ void BalanceDrive::periodic()
     }
 
     m_bus->poll();
+    stepTiltFilter();   // no-op if update() already did it this cycle
 
     // Heading: integrate the IMU yaw rate every cycle (all states), so it is current when
     // balancing starts. Only with fresh IMU data; dt capped so a gap can't add a jump.
@@ -349,7 +557,11 @@ void BalanceDrive::periodic()
         const double dt = std::chrono::duration<double>(t - m_lastHeadingTime).count();
         m_lastHeadingTime = t;
         double yr = 0.0;
-        if (g_myRobotNode->isImuFresh(0.1) && imuYawRate(yr))
+        double wc[3];
+        correctedGyro(wc);
+        const bool yrOk = m_upValid && g_myRobotNode->isImuFresh(0.1) &&
+                          std::isfinite(yr = m_up[0] * wc[0] + m_up[1] * wc[1] + m_up[2] * wc[2]);
+        if (yrOk)
         {
             m_yawRate = yr;
             if (m_headingValid)
@@ -389,6 +601,7 @@ void BalanceDrive::periodic()
         m_dutyL = m_dutyR = 0.0;
         m_balanceOutput = m_pTerm = m_dTerm = m_vTerm = m_xTerm = m_steer = 0.0;
         m_xRefValid = m_headRefValid = false;   // not balancing: next start takes new references
+        resetDriveTargets();
         if (m_calActive)
         {
             m_calActive = false;
@@ -419,15 +632,16 @@ void BalanceDrive::periodic()
     m_bus->sendHeartbeat(drive ? enableBits : 0);
     m_left->setDutyCycle(drive ? static_cast<float>(m_dutyL) : 0.0f);
     m_right->setDutyCycle(drive ? static_cast<float>(m_dutyR) : 0.0f);
+    m_tiltSteppedThisCycle = false;
 }
 
 std::string BalanceDrive::describeConfig() const
 {
-    char buf[512];
+    char buf[1024];
     std::snprintf(buf, sizeof buf,
-                  "kP=%.3f duty/rad, kD=%.3f duty/(rad/s), kV=%.3f duty/(m/s), kX=%.3f duty/m (max %.2f), kHeadingP=%.3f duty/rad, kHeadingD=%.3f duty/(rad/s) (max %.2f), kFriction=%.3f (width %.3f), kBalanceAngle=%.4f rad (%.1f deg), "
+                  "tilt filter tau=%.2f s (gate %.2f), kP=%.3f duty/rad, kD=%.3f duty/(rad/s), kV=%.3f duty/(m/s), kX=%.3f duty/m (max %.2f), outer lean cap %.1f deg, kHeadingP=%.3f duty/rad, kHeadingD=%.3f duty/(rad/s) (max %.2f), kFriction=%.3f (width %.3f), kBalanceAngle=%.4f rad (%.1f deg), "
                   "kMaxOutput=%.3f, kDutyLimit=%.3f, kStartWindow=%.1f deg, kTiltCutoff=%.1f deg",
-                  kP, kD, kV, kX, kMaxPositionTerm, kHeadingP, kHeadingD, kMaxSteer, kFriction, kFrictionWidth, m_balanceAngle, m_balanceAngle * kRadToDeg, kMaxOutput, kDutyLimit,
+                  kTiltFilterTau, kAccelGate, kP, kD, kV, kX, kMaxPositionTerm, kMaxOuterLean * kRadToDeg, kHeadingP, kHeadingD, kMaxSteer, kFriction, kFrictionWidth, m_balanceAngle, m_balanceAngle * kRadToDeg, kMaxOutput, kDutyLimit,
                   kStartWindow * kRadToDeg, kTiltCutoff * kRadToDeg);
     return buf;
 }
@@ -435,11 +649,18 @@ std::string BalanceDrive::describeConfig() const
 void BalanceDrive::fillTelemetry(RunLogger::Row& r) const
 {
     double tilt = 0.0, tiltRate = 0.0;
-    if (imuTilt(tilt, tiltRate))
+    if (filterTilt(tilt, tiltRate))
     {
         r.tiltDeg = tilt * kRadToDeg;
         r.tiltRateDps = tiltRate * kRadToDeg;
     }
+    if (imuTilt(tilt, tiltRate))
+    {
+        r.tiltFusedDeg = tilt * kRadToDeg;
+    }
+    r.tiltAccelDeg = accelDirTilt() * kRadToDeg;
+    r.tiltAccCompDeg = m_accCompValid ? std::asin(std::clamp(m_accComp[0], -1.0, 1.0)) * kRadToDeg : NAN;
+    r.aFwd = m_aFwd;
     double err = 0.0, errRate = 0.0;
     r.imuOk = getTiltError(err, errRate);
     r.errDeg = err * kRadToDeg;
@@ -455,6 +676,8 @@ void BalanceDrive::fillTelemetry(RunLogger::Row& r) const
     r.headingDeg = m_heading * kRadToDeg;
     r.yawRateDps = m_yawRate * kRadToDeg;
     r.steer = m_steer;
+    r.vTarget = m_vTarget;
+    r.headingRefDeg = (m_headRefValid ? m_headRef : m_heading) * kRadToDeg;
 
     double vL = 0.0, vR = 0.0;
     r.speedOk = getWheelSpeeds(vL, vR);
@@ -545,8 +768,13 @@ void BalanceDrive::finishCalibration()
     g_myRobotNode->requestRumble(2);
 
     // Save from a background thread: the control thread must never touch the SD card.
-    const double deg = measured * kRadToDeg;
-    std::thread([deg]() {
+    // Not std::thread: started from the SCHED_FIFO control thread it would inherit that
+    // priority (an SD write at RT priority), and with mlockall its default 8 MB stack is
+    // locked at creation (5.5 ms overrun, 2026-12-20). Small stack, normal priority.
+    static double s_saveDeg;
+    s_saveDeg = measured * kRadToDeg;
+    auto save = [](void*) -> void* {
+        const double deg = s_saveDeg;
         const std::string path = balanceAngleFile();
         const std::string dir = path.substr(0, path.rfind('/'));
         mkdir(dir.c_str(), 0755);
@@ -559,5 +787,53 @@ void BalanceDrive::finishCalibration()
             std::fclose(f);
             std::rename(tmp.c_str(), path.c_str());
         }
-    }).detach();
+        return nullptr;
+    };
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 256 * 1024);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+    pthread_attr_setschedpolicy(&attr, SCHED_OTHER);
+    sched_param sp{};
+    sp.sched_priority = 0;
+    pthread_attr_setschedparam(&attr, &sp);
+    pthread_t th;
+    if (pthread_create(&th, &attr, save, nullptr) != 0)
+    {
+        g_myRobotNode->writeLog("Calibration: could not start the save thread; value used but NOT saved");
+    }
+    pthread_attr_destroy(&attr);
+}
+
+// ---- Driving ----
+
+void BalanceDrive::setDriveStick(double right, double up)
+{
+    m_stickRight = std::clamp(right, -1.0, 1.0);
+    m_stickUp = std::clamp(up, -1.0, 1.0);
+}
+
+void BalanceDrive::resetDriveTargets()
+{
+    m_vTarget = 0.0;
+    m_aTarget = m_jTarget = m_leanFF = 0.0;
+    m_runaway = false;
+    m_runawayTime = 0.0;
+    m_headRefRate = 0.0;
+    m_reverse = false;
+}
+
+void BalanceDrive::setFieldForward()
+{
+    if (!m_headingValid)
+    {
+        g_myRobotNode->writeLog("View ignored: no IMU heading");
+        g_myRobotNode->requestRumble(3);
+        return;
+    }
+    m_fieldZero = m_heading;
+    m_fieldZeroValid = true;
+    g_myRobotNode->writeLog("Field forward SET to the current heading");
+    g_myRobotNode->requestRumble(1);
 }
