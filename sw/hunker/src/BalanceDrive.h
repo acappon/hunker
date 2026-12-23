@@ -256,7 +256,7 @@ public:
     static constexpr double kDriveJerk = 2.0;                  // m/s³: full accel in 0.25 s
     static constexpr double kDriveTau = 0.5;                   // s, speed target approach
     static constexpr double kMaxPosLead = 0.15;                // m, position target vs robot while driving
-    static constexpr double kTurnRateMax = 60.0 * M_PI / 180.0; // rad/s on the heading target
+    static constexpr double kTurnRateMax = 30.0 * M_PI / 180.0; // rad/s on the heading target (60 until 2026-12-23)
     static constexpr double kSwitchToReverse = 100.0 * M_PI / 180.0;
     static constexpr double kSwitchToForward = 80.0 * M_PI / 180.0;
     // Feed-forwards so following a moving target doesn't need a big error:

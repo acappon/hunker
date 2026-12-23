@@ -235,10 +235,10 @@ void Robot::balancingPeriodic()
     // (speed / position / heading) inside BalanceDrive; never raw duty.
     // /joy axes from joy_node: up = +1 on the Y axes; the X axes are + to the LEFT
     // (joy_node negates SDL's +right), hence the minus. Checked by hand on 2026-12-20.
-    // OFF since 2026-12-20: after a turn the gyro's ~1 % cross-axis error biases the tilt
-    // estimate 3-4° "forward" and the robot ran backward into a wall (twice). Back on once
-    // the gyro alignment is calibrated.
-    constexpr bool kStickDriving = false;
+    // Was OFF 2026-12-20..23: after a turn the tilt estimate was biased 3-4° "forward" and
+    // the robot ran backward into a wall (twice). Back ON 2026-12-23 after the IMU switch to
+    // report 0x2A with frozen calibration (hand turns now leave ~0.7° of error).
+    constexpr bool kStickDriving = true;
     const double right = -g_myRobotNode->m_joy_axes[RobotNode::RJOY_LEFT_RIGHT];
     const double up = g_myRobotNode->m_joy_axes[RobotNode::RJOY_FWD_BACK];
     m_myBalanceDrive.setDriveStick(kStickDriving ? right : 0.0, kStickDriving ? up : 0.0);
