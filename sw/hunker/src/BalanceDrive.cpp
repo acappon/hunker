@@ -193,13 +193,15 @@ void BalanceDrive::stepTiltFilter()
     correctedAccel(a);
     correctedGyro(w);
     const double an = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
-    if (!g_myRobotNode->isImuFresh(0.1) || !(an > 1.0) || !std::isfinite(an) ||
-        !std::isfinite(w[0] + w[1] + w[2]))
+    // Both streams must be live: /imu (0x2A, gyro) and /imu/accel (since 2026-12-23 separate).
+    if (!g_myRobotNode->isImuFresh(0.1) || g_myRobotNode->accelAgeSec() > 0.1 || !(an > 1.0) ||
+        !std::isfinite(an) || !std::isfinite(w[0] + w[1] + w[2]))
     {
         m_upValid = false;   // next good sample restarts from the accelerometer
         return;
     }
     const double am[3] = {a[0] / an, a[1] / an, a[2] / an};
+    const uint64_t accelSeq = g_myRobotNode->m_accel_seq;
 
     if (!m_upValid)
     {
@@ -208,6 +210,8 @@ void BalanceDrive::stepTiltFilter()
             m_up[i] = am[i];
         }
         m_accelNormAvg = an;
+        m_lastAccelSeq = accelSeq;
+        m_lastAccelTime = t;
         m_upValid = true;
         return;
     }
@@ -226,13 +230,21 @@ void BalanceDrive::stepTiltFilter()
     // (Subtracting the AXLE acceleration was tried on 2026-12-20 and made it fall within 2 s:
     // the IMU sits high on the body, which stays fairly still while the axle darts ±5 m/s²
     // under it. Don't.)
-    m_accelNormAvg += (an - m_accelNormAvg) * (dt / kAccelNormTau);
-    if (std::fabs(an - m_accelNormAvg) < kAccelGate * m_accelNormAvg)
+    // Only a NEW accel sample corrects, weighted by the time since the previous one, so the
+    // time constant stays kTiltFilterTau whatever the accelerometer's report rate is.
+    if (accelSeq != m_lastAccelSeq)
     {
-        const double k = dt / kTiltFilterTau;
-        for (int i = 0; i < 3; ++i)
+        const double dtA = std::min(std::chrono::duration<double>(t - m_lastAccelTime).count(), 0.05);
+        m_lastAccelSeq = accelSeq;
+        m_lastAccelTime = t;
+        m_accelNormAvg += (an - m_accelNormAvg) * (dtA / kAccelNormTau);
+        if (std::fabs(an - m_accelNormAvg) < kAccelGate * m_accelNormAvg)
         {
-            u[i] += k * (am[i] - u[i]);
+            const double k = dtA / kTiltFilterTau;
+            for (int i = 0; i < 3; ++i)
+            {
+                u[i] += k * (am[i] - u[i]);
+            }
         }
     }
 

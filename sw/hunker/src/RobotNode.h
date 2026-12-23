@@ -29,6 +29,7 @@ public:
     bool isRobotEnabled();
     bool isImuFresh(double maxAgeSec = 0.1);   // an /imu message arrived within maxAgeSec
     double imuAgeSec();                        // time since the last /imu message
+    double accelAgeSec();                      // time since the last /imu/accel message
     void emergencyStop();
 
     typedef enum
@@ -94,10 +95,14 @@ public:
         NUMBER_OF_AXES
     } IMU_AXES;
 
-    // Written by the /imu callback, read by the control thread: both hold m_stateMutex.
+    // Written by the /imu and /imu/accel callbacks, read by the control thread: both hold
+    // m_stateMutex. Orientation and angular velocity come from the same 0x2A sample (/imu);
+    // the accelerometer arrives separately (/imu/accel), and m_accel_seq counts its samples
+    // so the tilt filter uses each one exactly once.
     std::array<double, NUMBER_OF_AXES> m_imu_orientation{};        // zero = invalid until the first message
     std::array<double, NUMBER_OF_AXES> m_imu_linear_acceleration{};
     std::array<double, NUMBER_OF_AXES> m_imu_angular_velocity{};
+    uint64_t m_accel_seq = 0;
 
 private: // functions
     void safetyFunction();
@@ -116,6 +121,7 @@ private: // functions
 
     void joy_callback(const sensor_msgs::msg::Joy::SharedPtr msg);
     void imu_callback(const sensor_msgs::msg::Imu::SharedPtr msg);
+    void accel_callback(const sensor_msgs::msg::Imu::SharedPtr msg);
 
     bool areAllJoysticksInDeadzone();
     void sendXboxRumble(double intensity = 0.5);
@@ -140,10 +146,12 @@ private: // data
     rclcpp::Subscription<sensor_msgs::msg::Joy>::SharedPtr m_joystick_sub;
     rclcpp::Publisher<sensor_msgs::msg::JoyFeedback>::SharedPtr m_feedback_publisher;
     rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr m_imu_sub;
+    rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr m_accel_sub;
 
     // steady_clock, not rclcpp::Time: the control thread must not call into rclcpp.
     std::chrono::steady_clock::time_point m_last_joy_msg_time{};
     std::chrono::steady_clock::time_point m_last_imu_msg_time{};
+    std::chrono::steady_clock::time_point m_last_accel_msg_time{};
     int m_rumblePulses = 0;            // queued pulses (under the lock); played after it is released
     bool m_rumbleOn = false;           // safety-timer thread only
     bool m_isControllerConnected;

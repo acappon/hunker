@@ -50,14 +50,22 @@ class GyroCheck(Node):
         self.still_since = None
         self.moves = 0
         self.create_subscription(Imu, "/imu", self.cb, qos_profile_sensor_data)
+        # Since 2026-12-23 /imu carries no accel (0x2A only); it comes on /imu/accel.
+        self.accel = None
+        self.create_subscription(Imu, "/imu/accel", self.accel_cb, qos_profile_sensor_data)
         print("waiting for the robot to be still...", flush=True)
 
+    def accel_cb(self, m):
+        self.accel = m.linear_acceleration
+
     def cb(self, m):
+        if self.accel is None:
+            return
         t = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
         dt = 0.0 if self.t_last is None else min(max(t - self.t_last, 0.0), 0.02)
         self.t_last = t
         w = [m.angular_velocity.x, m.angular_velocity.y, m.angular_velocity.z]
-        a = [m.linear_acceleration.x, m.linear_acceleration.y, m.linear_acceleration.z]
+        a = [self.accel.x, self.accel.y, self.accel.z]
         if math.sqrt(sum(c * c for c in a)) < 1.0:
             return
         a = norm(a)

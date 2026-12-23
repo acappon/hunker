@@ -7,9 +7,6 @@
 #include "bno08x_ros2_driver/i2c_interface.hpp"
 #include "bno08x_ros2_driver/uart_interface.hpp"
 
-constexpr uint8_t ROTATION_VECTOR_RECEIVED = 0x01;
-constexpr uint8_t ACCELEROMETER_RECEIVED = 0x02;
-constexpr uint8_t GYROSCOPE_RECEIVED = 0x04;
 
 BNO08x_ROS::BNO08x_ROS()
     : Node("bno08x_ros")
@@ -24,6 +21,13 @@ BNO08x_ROS::BNO08x_ROS()
         imu_publisher_ = this->create_publisher<sensor_msgs::msg::Imu>(
             "/imu",
             rclcpp::SensorDataQoS());
+        accel_publisher_ = this->create_publisher<sensor_msgs::msg::Imu>(
+            "/imu/accel",
+            rclcpp::SensorDataQoS());
+        // ROS convention: covariance[0] = -1 means "this field is not provided".
+        imu_msg_.linear_acceleration_covariance[0] = -1.0;
+        accel_msg_.orientation_covariance[0] = -1.0;
+        accel_msg_.angular_velocity_covariance[0] = -1.0;
         RCLCPP_INFO(this->get_logger(), "IMU Publisher created");
         RCLCPP_INFO(this->get_logger(), "IMU Rate: %d", imu_rate_);
     }
@@ -219,33 +223,83 @@ void BNO08x_ROS::init_sensor()
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
 
+    // Log what 0x2A is integrated from (FRS GYRO_INTEGRATED_RV_CONFIG, word 0 = reference
+    // sensor ID: 0x05 rotation vector, 0x08 game RV, 0x28 AR/VR rotation vector, 0x29 AR/VR game RV).
+    uint32_t girv_cfg[8] = {0};
+    uint16_t girv_words = 8;
+    const int frs_rc = sh2_getFrs(GYRO_INTEGRATED_RV_CONFIG, girv_cfg, &girv_words);
+    if (frs_rc == SH2_OK && girv_words > 0)
+    {
+        RCLCPP_INFO(this->get_logger(), "BNO085 0x2A config (FRS 0xA1A2, %u words): 0x%08X 0x%08X 0x%08X",
+                    girv_words, girv_cfg[0], girv_cfg[1], girv_cfg[2]);
+    }
+    else
+    {
+        RCLCPP_INFO(this->get_logger(), "BNO085 0x2A config (FRS 0xA1A2): not set, sensor default in use (rc=%d, words=%u)",
+                    frs_rc, girv_words);
+    }
+
     enable_reports();
 }
 
-// Orientation report: GAME rotation vector = gyro + accelerometer, no magnetometer.
-// Changed 2026-12-20 from SH2_ROTATION_VECTOR: with the magnetometer (next to the motors and
-// battery cables) the fused "up" was off by 1-2.5 deg for 2-3 s after every quick turn, and
-// 2-4 deg while balancing (tools/imu_up_check.py); that drove the robot backwards. Yaw in
-// this report drifts slowly; the robot's heading is integrated from the gyro anyway.
-static constexpr sh2_SensorId_t kOrientationReport = SH2_GAME_ROTATION_VECTOR;
-
+// Reports (changed 2026-12-23):
+//  - /imu       = SH2_GYRO_INTEGRATED_RV (0x2A) ONLY: quaternion and angular velocity from the
+//                 SAME sample, published on every report. Before, /imu combined the game
+//                 rotation vector (0x08), accelerometer (0x01) and calibrated gyro (0x02),
+//                 which arrive at different times, so a message could carry a stale gyro.
+//                 linear_acceleration is not filled (covariance[0] = -1).
+//  - /imu/accel = SH2_ACCELEROMETER (0x01) only, published on every report (orientation and
+//                 angular_velocity not filled). RobotNode's tilt filter uses each new sample.
+// 0x2A arrives on its own SHTP channel ("inputGyroRv") without the usual report header;
+// the sh2 library decodes it (angular velocity Q10 rad/s, quaternion Q14).
+// Earlier history: the orientation report became the GAME rotation vector (no magnetometer)
+// on 2026-12-20, because the magnetometer (next to the motors and battery cables) put the
+// fused "up" 1-2.5 deg off after quick turns. Which fusion output 0x2A integrates from is set
+// by FRS record GYRO_INTEGRATED_RV_CONFIG, logged at start-up.
 bool BNO08x_ROS::enable_reports()
 {
     const uint32_t interval_us = 1000000 / this->imu_rate_;   // Hz to us
     bool ok = true;
-    if (!this->bno08x_->enable_report(kOrientationReport, interval_us))
+
+    // Freeze the accelerometer (and gyro) calibration (2026-12-23). With the sensor's dynamic
+    // calibration on, its accel scale changed by itself: x read 13.0-13.3 m/s^2 on 12-20, ~12.4
+    // on 12-21, 9.7 after a 6-position test on 12-23. BalanceDrive's kAccelScale/kGyroCorr
+    // are fitted to one calibration, so a silent change bends the tilt (the 12-21 runaway).
+    // Not persistent in the sensor, so this runs after every reset (start-up, recovery,
+    // sensor-reported reset). Auto-save off too, so the stored calibration can't change.
+    uint8_t cal = 0;
+    if (sh2_getCalConfig(&cal) == SH2_OK)
     {
-        RCLCPP_ERROR(this->get_logger(), "Failed to enable rotation vector sensor");
+        const uint8_t want = cal & ~(SH2_CAL_ACCEL | SH2_CAL_GYRO);
+        const int rc1 = sh2_setCalConfig(want);
+        const int rc2 = sh2_setDcdAutoSave(false);
+        uint8_t now = 0xFF;
+        sh2_getCalConfig(&now);
+        if (rc1 != SH2_OK || rc2 != SH2_OK || (now & (SH2_CAL_ACCEL | SH2_CAL_GYRO)))
+        {
+            RCLCPP_ERROR(this->get_logger(), "BNO085: could not freeze calibration (setCalConfig rc=%d, autosave rc=%d, now 0x%02X)",
+                         rc1, rc2, now);
+            ok = false;
+        }
+        else
+        {
+            RCLCPP_INFO(this->get_logger(), "BNO085: accel/gyro dynamic calibration OFF, DCD auto-save OFF (cal config 0x%02X -> 0x%02X)",
+                        cal, now);
+        }
+    }
+    else
+    {
+        RCLCPP_ERROR(this->get_logger(), "BNO085: could not read calibration config");
+        ok = false;
+    }
+    if (!this->bno08x_->enable_report(SH2_GYRO_INTEGRATED_RV, interval_us))
+    {
+        RCLCPP_ERROR(this->get_logger(), "Failed to enable gyro-integrated rotation vector (0x2A)");
         ok = false;
     }
     if (!this->bno08x_->enable_report(SH2_ACCELEROMETER, interval_us))
     {
-        RCLCPP_ERROR(this->get_logger(), "Failed to enable accelerometer sensor");
-        ok = false;
-    }
-    if (!this->bno08x_->enable_report(SH2_GYROSCOPE_CALIBRATED, interval_us))
-    {
-        RCLCPP_ERROR(this->get_logger(), "Failed to enable gyroscope sensor");
+        RCLCPP_ERROR(this->get_logger(), "Failed to enable accelerometer");
         ok = false;
     }
     return ok;
@@ -275,43 +329,34 @@ void BNO08x_ROS::sensor_callback(void *cookie, sh2_SensorValue_t *sensor_value)
     DEBUG_LOG("Sensor Callback");
     switch (sensor_value->sensorId)
     {
-    case kOrientationReport:
-        this->imu_msg_.orientation.x = sensor_value->un.gameRotationVector.i;
-        this->imu_msg_.orientation.y = sensor_value->un.gameRotationVector.j;
-        this->imu_msg_.orientation.z = sensor_value->un.gameRotationVector.k;
-        this->imu_msg_.orientation.w = sensor_value->un.gameRotationVector.real;
-        imu_received_flag_ |= ROTATION_VECTOR_RECEIVED;
+    case SH2_GYRO_INTEGRATED_RV:
+    {
+        const auto &g = sensor_value->un.gyroIntegratedRV;
+        last_data_time_ = std::chrono::steady_clock::now();   // watchdog: sensor is alive
+        imu_msg_.orientation.x = g.i;
+        imu_msg_.orientation.y = g.j;
+        imu_msg_.orientation.z = g.k;
+        imu_msg_.orientation.w = g.real;
+        imu_msg_.angular_velocity.x = g.angVelX;
+        imu_msg_.angular_velocity.y = g.angVelY;
+        imu_msg_.angular_velocity.z = g.angVelZ;
+        imu_msg_.header.frame_id = frame_id_;
+        imu_msg_.header.stamp = this->get_clock()->now();
+        if (imu_publisher_)
+            imu_publisher_->publish(imu_msg_);
         break;
+    }
     case SH2_ACCELEROMETER:
-        this->imu_msg_.linear_acceleration.x = sensor_value->un.accelerometer.x;
-        this->imu_msg_.linear_acceleration.y = sensor_value->un.accelerometer.y;
-        this->imu_msg_.linear_acceleration.z = sensor_value->un.accelerometer.z;
-        imu_received_flag_ |= ACCELEROMETER_RECEIVED;
-        break;
-    case SH2_GYROSCOPE_CALIBRATED:
-        this->imu_msg_.angular_velocity.x = sensor_value->un.gyroscope.x;
-        this->imu_msg_.angular_velocity.y = sensor_value->un.gyroscope.y;
-        this->imu_msg_.angular_velocity.z = sensor_value->un.gyroscope.z;
-        imu_received_flag_ |= GYROSCOPE_RECEIVED;
+        accel_msg_.linear_acceleration.x = sensor_value->un.accelerometer.x;
+        accel_msg_.linear_acceleration.y = sensor_value->un.accelerometer.y;
+        accel_msg_.linear_acceleration.z = sensor_value->un.accelerometer.z;
+        accel_msg_.header.frame_id = frame_id_;
+        accel_msg_.header.stamp = this->get_clock()->now();
+        if (accel_publisher_)
+            accel_publisher_->publish(accel_msg_);
         break;
     default:
         break;
-    }
-
-    // Publish on every rotation-vector report (the fastest, ~300 Hz), carrying the latest
-    // gyro and accel values. Waiting for one of each report capped /imu at the accelerometer's
-    // rate (~70 Hz). Flags are never cleared: they only gate the first publish until every
-    // field has real data.
-    if (sensor_value->sensorId == kOrientationReport)
-    {
-        last_data_time_ = std::chrono::steady_clock::now();   // watchdog: sensor is alive
-    }
-    if (sensor_value->sensorId == kOrientationReport &&
-        imu_received_flag_ == (ROTATION_VECTOR_RECEIVED | ACCELEROMETER_RECEIVED | GYROSCOPE_RECEIVED))
-    {
-        this->imu_msg_.header.frame_id = this->frame_id_;
-        this->imu_msg_.header.stamp = this->get_clock()->now();
-        this->imu_publisher_->publish(this->imu_msg_);
     }
 }
 
@@ -322,7 +367,7 @@ void BNO08x_ROS::interrupt_thread_func()
     // Timeout so we can check running_ flag and exit cleanly on shutdown
     constexpr timespec timeout = {0, 50'000'000}; // 50ms watchdog
 
-    // No rotation-vector report for this long (normally every ~3 ms) = stalled: reset the
+    // No 0x2A report for this long (normally every few ms) = stalled: reset the
     // sensor and set it up again. Retried at most once a second until it answers.
     constexpr auto kStallTimeout = std::chrono::milliseconds(200);
     constexpr auto kRetryInterval = std::chrono::seconds(1);

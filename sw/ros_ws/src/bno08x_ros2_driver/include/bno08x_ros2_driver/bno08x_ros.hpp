@@ -23,7 +23,7 @@ private:
     void init_parameters();                      
     void init_comms();
     void init_sensor();
-    bool enable_reports();      // rotation vector, accelerometer, calibrated gyro
+    bool enable_reports();      // 0x2A gyro-integrated rotation vector, accelerometer
     bool recover_sensor();      // soft reset + re-open + re-enable reports; interrupt thread only
     void init_gpio();
     void cleanup_gpio();
@@ -33,9 +33,11 @@ private:
      void interrupt_thread_func();
 
     // ROS2
-    rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr          imu_publisher_;
+    rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr          imu_publisher_;    // /imu: 0x2A
+    rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr          accel_publisher_;  // /imu/accel: 0x01
 
     sensor_msgs::msg::Imu           imu_msg_;
+    sensor_msgs::msg::Imu           accel_msg_;
     sensor_msgs::msg::MagneticField mag_msg_;
 
     std::string frame_id_;
@@ -43,7 +45,6 @@ private:
     bool        publish_magnetic_field_{false};
     int         imu_rate_{100};
     int         magnetic_field_rate_{100};
-    uint8_t     imu_received_flag_{0};
 
     // Stall watchdog (interrupt thread only). A sensor that resets or locks up (e.g. a
     // jostled wire) forgets its report configuration and goes silent; recover it.

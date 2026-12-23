@@ -33,16 +33,24 @@ class UpCheck(Node):
         self.a = [0.0, 0.0, 0.0]
         self.hdg = 0.0
         self.create_subscription(Imu, "/imu", self.cb, qos_profile_sensor_data)
+        # Since 2026-12-23 /imu carries no accel (0x2A only); it comes on /imu/accel.
+        self.accel = None
+        self.create_subscription(Imu, "/imu/accel", self.accel_cb, qos_profile_sensor_data)
         self.create_timer(0.5, self.report)
 
+    def accel_cb(self, m):
+        self.accel = m.linear_acceleration
+
     def cb(self, m):
+        if self.accel is None:
+            return
         q = m.orientation
         n = math.sqrt(q.w**2 + q.x**2 + q.y**2 + q.z**2)
         if n < 0.5:
             return
         w, x, y, z = q.w / n, q.x / n, q.y / n, q.z / n
         u = (2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y))
-        acc = m.linear_acceleration
+        acc = self.accel
         an = math.sqrt(acc.x**2 + acc.y**2 + acc.z**2)
         if an < 1.0:
             return

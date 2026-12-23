@@ -64,7 +64,9 @@ public:
     static constexpr double kCalMaxSpeed = 0.4;                      // m/s
     static constexpr double kCalMaxChange = 3.0 * M_PI / 180.0;
     static constexpr double kBalanceSlew = 0.5 * M_PI / 180.0;       // rad/s toward a new value
-    static constexpr double kBalanceAngleMin = 25.0 * M_PI / 180.0;  // sanity range for the file
+    // Sanity range for the file. Was 25-50°; widened 2026-12-23 when the IMU changes (0x2A,
+    // identity corrections, frozen sensor calibration) moved the reading to ~20°.
+    static constexpr double kBalanceAngleMin = 10.0 * M_PI / 180.0;
     static constexpr double kBalanceAngleMax = 50.0 * M_PI / 180.0;
     static std::string balanceAngleFile();   // ~/hunker_config/balance_angle (degrees, text)
 
@@ -115,7 +117,8 @@ private:
 
     // ---- Tilt: our own complementary filter (2026-12-20) ----
     // m_up = world "up" in the IMU frame. Each cycle it is rotated by the gyro (du/dt = u × ω)
-    // and pulled toward the accelerometer direction with time constant kTiltFilterTau.
+    // and pulled toward the accelerometer direction with time constant kTiltFilterTau (on each
+    // NEW /imu/accel sample only, since 2026-12-23).
     // Why: the BNO085's fused orientation was off by 1-2.5° for 2-3 s after every quick turn
     // (tools/imu_up_check.py, with and without the magnetometer), and by ~4° for several
     // seconds while balancing, which drove the robot backward at 0.5 m/s while the raw
@@ -130,19 +133,25 @@ private:
     bool m_tiltSteppedThisCycle = false;
     double m_accelNormAvg = 0.0;    // slow average of |accel| (reads ~13.3, not 9.8)
     std::chrono::steady_clock::time_point m_lastTiltTime{};
+    uint64_t m_lastAccelSeq = 0;    // RobotNode::m_accel_seq of the last accel sample used
+    std::chrono::steady_clock::time_point m_lastAccelTime{};
 public:
-    // IMU calibration, fitted 2026-12-20 by tools/gyro_fit.py from 7 min of hand moves
-    // (recording: kickstand turns, turns held at the balance angle, tips, rolls).
-    // Accelerometer: each axis reads too high by its own factor (|a| at rest was 13.1 with x
-    // up but 11.4 at the balance angle), so its DIRECTION was bent; divide per axis.
-    // Gyro: w_used = kGyroCorr · w_raw. Without it a ~110° turn at the balance angle left
-    // 11-16° of tilt error (gyro only); with it ~1° (held-out moves). This is what made the
-    // robot back up after turns. With the corrected accel, the old balance point 36.5°
-    // reads ~30.9°.
-    static constexpr double kAccelScale[3] = {1.335, 1.000, 1.078};
-    static constexpr double kGyroCorr[3][3] = {{+1.06666, -0.10171, +0.20422},
-                                               {+0.01332, +0.84408, -0.00770},
-                                               {-0.01051, -0.05825, +0.97856}};
+    // IMU corrections. 2026-12-23: IDENTITY (no correction).
+    // History: on 2026-12-20 tools/gyro_fit.py fitted kAccelScale {1.335, 1.000, 1.078} and a
+    // gyro matrix (diag 1.07/0.84/0.98, off-diagonals up to 0.20) for the old reports (0x02
+    // gyro, 0x01 accel with the sensor's own accel calibration then reading x 13.0-13.3).
+    // The sensor's dynamic accel calibration then changed by itself (x ~12.4 on 12-21, which
+    // caused the 12-21 runaway; 9.7 after a 6-position test on 12-23). It is now FROZEN by the
+    // driver, and the accel reads ~9.6-9.8 on every axis (6 poses on 12-23), so no scale.
+    // With /imu = 0x2A, the raw gyro propagates "up" to within 0.73° mean / 1.29° max over 19
+    // hand turns of ~95° (kickstand and balance angle, tools/gyro_fit.py on
+    // ~/hunker_logs/imu/handmoves*_20261223.csv), while the old matrix gave 5.6-6.2° mean,
+    // up to 21°. New fitted matrices didn't hold up on held-out moves, so none is used.
+    // Keep the hooks: refit if the sensor or its calibration changes.
+    static constexpr double kAccelScale[3] = {1.0, 1.0, 1.0};
+    static constexpr double kGyroCorr[3][3] = {{1.0, 0.0, 0.0},
+                                               {0.0, 1.0, 0.0},
+                                               {0.0, 0.0, 1.0}};
 private:
     static constexpr double kTiltFilterTau = 1.0;    // s (0.3 with axle-accel compensation fell over, 2026-12-20)
     static constexpr double kAccelFwdTau = 0.05;     // s, smoothing of d/dt wheel speed
@@ -180,7 +189,9 @@ private:
     // Test 5 at 35.8°: crept forward, a little slower -> true point between 35.8° and 36.6°.
     // Default only: the balance point in use is m_balanceAngle, loaded at start-up from
     // kBalanceAngleFile (written by the Menu calibration) when that file is valid.
-    static constexpr double kDefaultBalanceAngle = 0.632;   // rad (36.2°); tried 0.639 (back), 0.595/0.625 (fwd)
+    // rad, used only if ~/hunker_config/balance_angle is missing/invalid. 19.95° = hand-hold
+    // on 2026-12-23 with the current IMU setup (was 0.632 rad = 36.2° with the old BNO fusion).
+    static constexpr double kDefaultBalanceAngle = 19.95 * M_PI / 180.0;
 
     // Proportional gain, duty per radian of tilt error (error + = tipped forward).
     // Holding a tilt against gravity needs ≈ 0.37 duty/rad (9.6 kg, 5:1, 8" wheel,

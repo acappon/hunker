@@ -25,6 +25,7 @@ RobotNode::~RobotNode()
     m_joystick_sub.reset();
     m_feedback_publisher.reset();
     m_imu_sub.reset();
+    m_accel_sub.reset();
     m_safetyTimer.reset();
 
     // Last: print whatever is still queued.
@@ -159,7 +160,8 @@ void RobotNode::init()
         m_runLogger.setHeader(m_robot.m_myBalanceDrive.describeConfig());
         m_linkProbe.start();
 
-        m_last_joy_msg_time = m_last_imu_msg_time = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+        m_last_joy_msg_time = m_last_imu_msg_time = m_last_accel_msg_time =
+            std::chrono::steady_clock::now() - std::chrono::seconds(10);
 
         // Subscribe to joystick messages
         auto qos_joy = rclcpp::QoS(rclcpp::QoSInitialization::from_rmw(rmw_qos_profile_sensor_data));
@@ -182,6 +184,10 @@ void RobotNode::init()
         m_imu_sub = this->create_subscription<sensor_msgs::msg::Imu>(
             "/imu", qos_imu,
             std::bind(&RobotNode::imu_callback, this, std::placeholders::_1));
+        // Accelerometer on its own topic (since 2026-12-23): only linear_acceleration is filled.
+        m_accel_sub = this->create_subscription<sensor_msgs::msg::Imu>(
+            "/imu/accel", qos_imu,
+            std::bind(&RobotNode::accel_callback, this, std::placeholders::_1));
 
         m_safetyTimer = this->create_wall_timer(
             std::chrono::milliseconds(250),
@@ -298,6 +304,11 @@ void RobotNode::logThreadMain()
 double RobotNode::imuAgeSec()
 {
     return secondsSince(m_last_imu_msg_time);
+}
+
+double RobotNode::accelAgeSec()
+{
+    return secondsSince(m_last_accel_msg_time);
 }
 
 bool RobotNode::isImuFresh(double maxAgeSec)
@@ -685,7 +696,8 @@ bool RobotNode::takeButtonPress(JOY_BUTTONS button)
     return pressed && m_isControllerConnected;   // never act on a press from a lost controller
 }
 
-// Callback function for IMU messages
+// /imu: the BNO085's gyro-integrated rotation vector (0x2A). Quaternion and angular velocity
+// come from the same sample; linear_acceleration is not filled (it comes on /imu/accel).
 void RobotNode::imu_callback(const sensor_msgs::msg::Imu::SharedPtr msg)
 {
     std::lock_guard<PiMutex> lock(m_stateMutex);
@@ -696,13 +708,20 @@ void RobotNode::imu_callback(const sensor_msgs::msg::Imu::SharedPtr msg)
     m_imu_orientation[IMU_AXES::Y] = msg->orientation.y;
     m_imu_orientation[IMU_AXES::Z] = msg->orientation.z;
 
-    m_imu_linear_acceleration[IMU_AXES::X] = msg->linear_acceleration.x;
-    m_imu_linear_acceleration[IMU_AXES::Y] = msg->linear_acceleration.y;
-    m_imu_linear_acceleration[IMU_AXES::Z] = msg->linear_acceleration.z;
-
     m_imu_angular_velocity[IMU_AXES::X] = msg->angular_velocity.x;
     m_imu_angular_velocity[IMU_AXES::Y] = msg->angular_velocity.y;
     m_imu_angular_velocity[IMU_AXES::Z] = msg->angular_velocity.z;
+}
+
+// /imu/accel: one new accelerometer sample per message.
+void RobotNode::accel_callback(const sensor_msgs::msg::Imu::SharedPtr msg)
+{
+    std::lock_guard<PiMutex> lock(m_stateMutex);
+    m_last_accel_msg_time = std::chrono::steady_clock::now();
+    m_imu_linear_acceleration[IMU_AXES::X] = msg->linear_acceleration.x;
+    m_imu_linear_acceleration[IMU_AXES::Y] = msg->linear_acceleration.y;
+    m_imu_linear_acceleration[IMU_AXES::Z] = msg->linear_acceleration.z;
+    ++m_accel_seq;
 }
 
 void RobotNode::sendXboxRumble(double vibe_intensity)

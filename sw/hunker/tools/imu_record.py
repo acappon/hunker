@@ -20,10 +20,18 @@ class Rec(Node):
         self.f.write("t,gx,gy,gz,ax,ay,az\n")
         self.n = 0
         self.create_subscription(Imu, "/imu", self.cb, qos_profile_sensor_data)
+        # Since 2026-12-23 /imu carries no accel (0x2A only); it comes on /imu/accel.
+        self.accel = None
+        self.create_subscription(Imu, "/imu/accel", self.accel_cb, qos_profile_sensor_data)
+
+    def accel_cb(self, m):
+        self.accel = m.linear_acceleration
 
     def cb(self, m):
+        if self.accel is None:
+            return
         t = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
-        w, a = m.angular_velocity, m.linear_acceleration
+        w, a = m.angular_velocity, self.accel
         self.f.write("%.6f,%.6f,%.6f,%.6f,%.5f,%.5f,%.5f\n" % (t, w.x, w.y, w.z, a.x, a.y, a.z))
         self.n += 1
         if self.n % 3000 == 0:
