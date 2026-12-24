@@ -104,31 +104,6 @@ static bool imuTilt(double& tilt, double& tiltRate)
     return true;
 }
 
-// Yaw rate: rotation rate about the true vertical, rad/s, + = counter-clockwise seen from
-// above (turning LEFT). It is the gyro vector projected on u (world up in the sensor frame),
-// so it doesn't depend on how the IMU is mounted or how far the robot leans. Gyro-only: no
-// wheel slip (dirt/sand) and no magnetometer (motors), drift ~1°/min.
-static bool imuYawRate(double& yawRate)
-{
-    using A = RobotNode::IMU_AXES;
-    const auto& q = g_myRobotNode->m_imu_orientation;
-    const auto& w = g_myRobotNode->m_imu_angular_velocity;
-
-    double qw = q[A::W], qx = q[A::X], qy = q[A::Y], qz = q[A::Z];
-    const double n = std::sqrt(qw * qw + qx * qx + qy * qy + qz * qz);
-    if (!(n > 0.5))
-    {
-        return false;
-    }
-    qw /= n; qx /= n; qy /= n; qz /= n;
-
-    const double ux = 2.0 * (qx * qz - qw * qy);
-    const double uy = 2.0 * (qy * qz + qw * qx);
-    const double uz = 1.0 - 2.0 * (qx * qx + qy * qy);
-    yawRate = ux * w[A::X] + uy * w[A::Y] + uz * w[A::Z];
-    return std::isfinite(yawRate);
-}
-
 bool BalanceDrive::getTiltError(double& error, double& rate) const
 {
     double tilt = 0.0;

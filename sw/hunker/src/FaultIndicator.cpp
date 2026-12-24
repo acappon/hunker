@@ -79,7 +79,7 @@ void FaultIndicator::update()
         {
             m_faultCount = 0;
             m_faultIdx++;
-            if (m_faultIdx >= m_faults.size())
+            if (m_faultIdx >= static_cast<int>(m_faults.size()))
             {
                 m_faultIdx = -1;
             }
