@@ -326,7 +326,44 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
     double vDesired = 0.0;
     m_headRefRate = 0.0;
     const double mag = std::min(1.0, std::hypot(m_stickRight, m_stickUp));
-    if (m_headingValid && m_headRefValid && mag > kStickDeadzone)
+    if (m_pivotDir != 0 && (mag > kStickDeadzone || !m_headingValid || !m_headRefValid))
+    {
+        stopPivot(mag > kStickDeadzone ? "stick moved" : "no IMU heading");
+    }
+    bool pivotDrive = false;
+    if (m_pivotDir != 0)
+    {
+        // Pivot test: heading target turns at a trapezoidal rate (ramp up, cruise, ramp down
+        // so it stops exactly at the total); the speed target follows so the LEFT wheel stays.
+        const double total = kPivotTurns * 2.0 * M_PI;
+        const double remaining = std::max(0.0, total - m_pivotDone);
+        const double cap = std::min(kPivotRate, std::sqrt(2.0 * kPivotAccel * remaining));
+        const double newRate = std::min(cap, m_pivotRate + kPivotAccel * dt);
+        const double angAccel = (newRate - m_pivotRate) / dt;
+        m_pivotRate = newRate;
+        const double step = std::min(m_pivotRate * dt, remaining);
+        m_pivotDone += step;
+        m_headRef += m_pivotDir * step;
+        m_headRefRate = m_pivotDir * step / dt;
+        // Turning left (+) moves the right wheel forward, so the centre goes forward.
+        const double aOld = m_aTarget;
+        m_vTarget = m_headRefRate * 0.5 * kTrackWidth;
+        m_aTarget = m_pivotDir * angAccel * 0.5 * kTrackWidth;
+        m_jTarget = (m_aTarget - aOld) / dt;
+        pivotDrive = true;
+        if (remaining - step <= 1e-9)
+        {
+            g_myRobotNode->writeLog("PIVOT test DONE: target turned %+.1f°, gyro heading moved %+.1f°, "
+                                    "heading error now %+.1f°",
+                                    m_pivotDir * total * kRadToDeg, (m_heading - m_pivotHeading0) * kRadToDeg,
+                                    (m_heading - m_headRef) * kRadToDeg);
+            g_myRobotNode->requestRumble(2);
+            m_pivotDir = 0;
+            m_pivotRate = 0.0;
+            m_vTarget = m_aTarget = 0.0;
+        }
+    }
+    else if (m_headingValid && m_headRefValid && mag > kStickDeadzone)
     {
         auto wrap = [](double a) { return std::remainder(a, 2.0 * M_PI); };
         const double stickDir = std::atan2(-m_stickRight, m_stickUp);   // field frame, + = left
@@ -354,6 +391,7 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
     // Speed target: acceleration ~ speed error (time constant kDriveTau), limited to
     // kDriveAccel, and the acceleration itself changes at most kDriveJerk (so the lean
     // target below ramps instead of stepping).
+    if (!pivotDrive)
     {
         const double aWanted = std::clamp((vDesired - m_vTarget) / kDriveTau, -kDriveAccel, kDriveAccel);
         const double aOld = m_aTarget;
@@ -803,6 +841,7 @@ void BalanceDrive::setDriveStick(double right, double up)
 
 void BalanceDrive::resetDriveTargets()
 {
+    stopPivot("balancing stopped");   // no-op unless a pivot test is running
     m_vTarget = 0.0;
     m_aTarget = m_jTarget = m_leanFF = 0.0;
     m_runaway = false;
@@ -823,4 +862,48 @@ void BalanceDrive::setFieldForward()
     m_fieldZeroValid = true;
     g_myRobotNode->writeLog("Field forward SET to the current heading");
     g_myRobotNode->requestRumble(1);
+}
+
+void BalanceDrive::startPivotTest(int dir)
+{
+    if (m_pivotDir != 0)
+    {
+        stopPivot("D-pad pressed");
+        return;
+    }
+    const char* refuse = nullptr;
+    if (!m_headingValid || !m_headRefValid)
+        refuse = "no IMU heading";
+    else if (std::hypot(m_stickRight, m_stickUp) > kStickDeadzone)
+        refuse = "right stick not centred";
+    else if (std::fabs(m_vTarget) > 0.05)
+        refuse = "still driving; let it stop first";
+    else if (m_calActive)
+        refuse = "balance calibration running";
+    if (refuse)
+    {
+        g_myRobotNode->writeLog("PIVOT test refused: %s", refuse);
+        g_myRobotNode->requestRumble(3);
+        return;
+    }
+    m_pivotDir = dir > 0 ? 1 : -1;
+    m_pivotDone = 0.0;
+    m_pivotRate = 0.0;
+    m_pivotHeading0 = m_heading;
+    g_myRobotNode->writeLog("PIVOT test START: %d turns %s about the left wheel (gyro heading %+.1f°)",
+                            kPivotTurns, m_pivotDir > 0 ? "LEFT" : "RIGHT", m_heading * kRadToDeg);
+    g_myRobotNode->requestRumble(1);
+}
+
+void BalanceDrive::stopPivot(const char* why)
+{
+    if (m_pivotDir == 0)
+    {
+        return;
+    }
+    g_myRobotNode->writeLog("PIVOT test ABORTED: %s (target had turned %+.1f° of %d turns)",
+                            why, m_pivotDir * m_pivotDone * kRadToDeg, kPivotTurns);
+    g_myRobotNode->requestRumble(3);
+    m_pivotDir = 0;
+    m_pivotRate = 0.0;
 }

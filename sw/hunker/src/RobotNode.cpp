@@ -670,6 +670,10 @@ void RobotNode::joy_callback(const sensor_msgs::msg::Joy::SharedPtr msg)
     m_joy_buttons[JOY_LOGITECH] = msg->buttons[8];   // the Xbox button
     m_joy_buttons[JOY_L3] = msg->buttons[9];
     m_joy_buttons[JOY_R3] = msg->buttons[10];
+    // D-pad: axis 7 is left/right, + = LEFT (same convention as the sticks' X axes).
+    const double dpadX = msg->axes.size() > 7 ? msg->axes[7] : 0.0;
+    m_joy_buttons[JOY_DPAD_LEFT] = dpadX > 0.5;
+    m_joy_buttons[JOY_DPAD_RIGHT] = dpadX < -0.5;
 
     // Latch presses (button went down) for the slower safety timer.
     for (int i = 0; i < NUMBER_OF_JOY_BUTTONS; ++i)

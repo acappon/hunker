@@ -57,6 +57,8 @@ public:
         JOY_LOGITECH,
         JOY_L3,
         JOY_R3,
+        JOY_DPAD_LEFT,    // D-pad (axis 7, + = left); treated as buttons (2026-12-25)
+        JOY_DPAD_RIGHT,
         NUMBER_OF_JOY_BUTTONS,
     } JOY_BUTTONS;
     bool m_joy_buttons[NUMBER_OF_JOY_BUTTONS] = {};     // current state, from the last /joy message

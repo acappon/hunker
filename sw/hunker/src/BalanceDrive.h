@@ -111,6 +111,11 @@ private:
     bool m_fieldZeroValid = false;
     void resetDriveTargets();
     double m_xRef = 0.0;                  // m
+    int m_pivotDir = 0;                   // pivot test: 0 = off, +1 = left, −1 = right
+    double m_pivotDone = 0.0;             // rad the heading target has turned so far
+    double m_pivotRate = 0.0;             // rad/s, current turn rate (unsigned)
+    double m_pivotHeading0 = 0.0;         // gyro heading when the test started
+    void stopPivot(const char* why);
     bool m_driving = false;               // last heartbeat enabled the SPARKs
 
     void logTilt();   // 10 lines/s, in every state
@@ -240,6 +245,23 @@ public:
     // speed target ramps to 0 and the robot holds where it stopped.
     void setDriveStick(double right, double up);   // -1..1, + = right / + = up (away from the driver)
     void setFieldForward();                        // View: current heading = field forward
+
+    // Pivot test (2026-12-25): measures the gyro's scale at the balance pose. While balancing,
+    // D-pad left/right turns the robot kPivotTurns full turns about its LEFT wheel: the right
+    // wheel drives forward around it for a left turn, backward for a right turn, so left then
+    // right ends where it started. Moves the heading and speed TARGETS only (like the stick):
+    // turn rate up to kPivotRate, ramped at kPivotAccel; speed = turn rate × kTrackWidth/2.
+    // Ends by itself after exactly kPivotTurns turns of the heading target. Stopped early by
+    // the right stick, another D-pad press, or balancing stopping (A, X, LB/RB, cutoff,
+    // runaway). Rumbles: 1 = started, 2 = done, 3 = refused/aborted.
+    void startPivotTest(int dir);                  // +1 = turn left (CCW from above), −1 = right
+    bool pivotActive() const { return m_pivotDir != 0; }
+    static constexpr int kPivotTurns = 3;
+    static constexpr double kPivotRate = 30.0 * M_PI / 180.0;    // rad/s
+    static constexpr double kPivotAccel = 15.0 * M_PI / 180.0;   // rad/s²
+    // Effective wheel spacing from the encoders vs the gyro in two turns of
+    // run_20261223_184129 (72.9° and 65.1°): 0.51 m both times.
+    static constexpr double kTrackWidth = 0.51;                  // m
 
     // Runaway guard (2026-12-20, after running backward into a wall at 1.2 m/s): true once the
     // mean wheel speed has been more than kRunawaySpeed off the speed target for kRunawayTime.

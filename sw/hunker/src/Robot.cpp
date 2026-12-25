@@ -120,6 +120,23 @@ void Robot::periodic()
     const bool pressedA = g_myRobotNode->takeButtonPress(RobotNode::JOY_A);
     const bool pressedMenu = g_myRobotNode->takeButtonPress(RobotNode::JOY_START);   // Menu (☰)
     const bool pressedView = g_myRobotNode->takeButtonPress(RobotNode::JOY_BACK);    // View (⧉)
+    const bool pressedDpadL = g_myRobotNode->takeButtonPress(RobotNode::JOY_DPAD_LEFT);
+    const bool pressedDpadR = g_myRobotNode->takeButtonPress(RobotNode::JOY_DPAD_RIGHT);
+
+    if (pressedDpadL || pressedDpadR)
+    {
+        // Pivot test (gyro scale at the balance pose), see BalanceDrive::startPivotTest().
+        if (m_robotState == ROBOT_STATE_BALANCING)
+        {
+            m_myBalanceDrive.startPivotTest(pressedDpadL ? +1 : -1);
+        }
+        else
+        {
+            g_myRobotNode->writeLog("D-pad %s ignored: pivot test only while balancing",
+                                    pressedDpadL ? "LEFT" : "RIGHT");
+            g_myRobotNode->requestRumble(3);
+        }
+    }
 
     if (pressedView)
     {
