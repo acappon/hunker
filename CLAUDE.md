@@ -356,7 +356,10 @@ To check it: `ip -details link show can0 | grep -E "state|bitrate"`. You should 
 - Safety guard: if no `/imu` message has arrived within 100 ms, `BalanceDrive` forces the balance term to 0, so only the joystick drives the wheels. Without this guard, a missing IMU gives tilt = 0 and therefore a constant −0.069 duty as soon as the robot is enabled.
 
 ## Backups
-- **SD card image, 2026-12-16 (latest):** first balance (try 9: 7.5 min with heading hold), boot service, 200 Hz control thread, run logging, controller link probe, log cleanup (`2c70c6e`). Made before the planned initramfs removal. 5.9 GB, on the user's Ubuntu desktop:
+- **SD card image, 2026-12-23 (latest):** IMU on report 0x2A with frozen calibration, balance point 19.95°, stick driving on (30°/s), clean-up (`e0350b5`, all pushed). 5.8 GB, on the user's Ubuntu desktop:
+  `/mnt/EAGLEHEAD/acappon/Docs/Hunker_images/OrangePi5/20261223_ImuProblesFixed_SlowDrivingOk.img.gz`
+  - Same procedure as below. Check: `zcat <file> | wc -c` = 31914983424.
+- **SD card image, 2026-12-16:** first balance (try 9: 7.5 min with heading hold), boot service, 200 Hz control thread, run logging, controller link probe, log cleanup (`2c70c6e`). Made before the planned initramfs removal. 5.9 GB, on the user's Ubuntu desktop:
   `/mnt/EAGLEHEAD/acappon/Docs/Hunker_images/OrangePi5/20261216_FirstBalance_StartsAtBoot.img.gz`
   - Same procedure as below (apt clean, journal vacuum, zero-fill on the Pi). Check: `zcat <file> | wc -c` = 31914983424.
 - **SD card image, 2026-11-26.** This is the state with networkd tether, IMU auto-recovery, wheel direction fixed and SPARK params fixed, ready for the first ground balance. 5.7 GB, on the user's Ubuntu desktop:
