@@ -346,9 +346,13 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
         m_headRef += m_pivotDir * step;
         m_headRefRate = m_pivotDir * step / dt;
         // Turning left (+) moves the right wheel forward, so the centre goes forward.
+        // The acceleration target goes through the same jerk limit as driving: it feeds the
+        // lean feed-forward and the D term (jerk/g), and an unlimited step spiked the duty to
+        // the cap for one cycle at each rate ramp (run_20261225_153402).
         const double aOld = m_aTarget;
+        const double aWanted = m_pivotDir * angAccel * 0.5 * kTrackWidth;
         m_vTarget = m_headRefRate * 0.5 * kTrackWidth;
-        m_aTarget = m_pivotDir * angAccel * 0.5 * kTrackWidth;
+        m_aTarget += std::clamp(aWanted - m_aTarget, -kDriveJerk * dt, kDriveJerk * dt);
         m_jTarget = (m_aTarget - aOld) / dt;
         pivotDrive = true;
         if (remaining - step <= 1e-9)
@@ -360,7 +364,7 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
             g_myRobotNode->requestRumble(2);
             m_pivotDir = 0;
             m_pivotRate = 0.0;
-            m_vTarget = m_aTarget = 0.0;
+            m_vTarget = 0.0;   // m_aTarget ramps to 0 through the normal (jerk-limited) path
         }
     }
     else if (m_headingValid && m_headRefValid && mag > kStickDeadzone)
