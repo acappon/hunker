@@ -101,12 +101,21 @@ private:
     double m_vTarget = 0.0;               // m/s, ramped
     double m_aTarget = 0.0;               // m/s², jerk-limited
     bool m_runaway = false;
-    double m_runawayTime = 0.0;           // s the speed error has been over kRunawaySpeed
+    double m_runawayTime = 0.0;           // s the speed error has been over kRunawaySpeed (not braking)
+    double m_runawayHardTime = 0.0;       // s the speed error has been over kRunawayHardSpeed
+    double m_speedHist[40] = {};          // mean wheel speed, last kRunawayHistory (= 40) cycles
+    int m_speedHistIdx = 0, m_speedHistCount = 0;
     double m_lastSpeed = 0.0;
     double m_jTarget = 0.0;               // m/s³, this cycle
     double m_leanFF = 0.0;                // rad, lean target from m_aTarget (+ = forward)
     double m_headRefRate = 0.0;           // rad/s, rate the heading target is moving
     bool m_reverse = false;
+    bool m_prevReverse = false;           // m_reverse last cycle (to see a flip)
+    bool m_stopFirst = false;             // hard reversal: stopping before going the other way
+    double m_stoppedTime = 0.0;           // s the wheels have been stopped while m_stopFirst
+    bool m_spotTurn = false;              // low speed: turning on the spot before driving off
+    double m_jFilt = 0.0;                 // m/s³, smoothed m_jTarget for the D term
+    bool m_recovering = false;            // runaway guard stage 1: stopping after a disturbance
     double m_fieldZero = 0.0;             // heading that counts as field "forward"
     bool m_fieldZeroValid = false;
     void resetDriveTargets();
@@ -229,7 +238,7 @@ private:
     // and sand). Steering duty s = kHeadingP·(heading − start heading) + kHeadingD·yaw rate,
     // clamped to ±kMaxSteer; left gets +s, right −s. Try 8 turned ~43° in a minute with none.
     // Rough scale: 0.02 duty difference ≈ 0.2 m/s per wheel ≈ 50°/s of turn, so these are small.
-    static constexpr double kHeadingP = 0.05;   // duty per rad (10° → 0.009)
+    static constexpr double kHeadingP = 0.10;   // duty per rad (10° → 0.017); 0.05 until 2026-12-25
     static constexpr double kHeadingD = 0.02;   // duty per rad/s
     static constexpr double kMaxSteer = 0.05;   // was 0.03 before driving (2026-12-20)
 
@@ -272,13 +281,40 @@ public:
     double lastSpeedTarget() const { return m_vTarget; }
     static constexpr double kRunawaySpeed = 0.6;   // m/s
     static constexpr double kRunawayTime = 0.2;    // s
+    static constexpr double kRunawayHardSpeed = 1.0;   // m/s: trips even while braking
+    static constexpr int kRunawayHistory = 40;         // cycles (0.2 s) to judge braking
+    static constexpr double kRunawayBrakeDrop = 0.02;  // m/s fall in |speed| over that = braking
+    static_assert(kRunawayHistory == 40, "m_speedHist is sized 40");
     static constexpr double kStickDeadzone = 0.15;
     static constexpr double kMaxDriveSpeed = 0.5;              // m/s at full stick
     static constexpr double kDriveAccel = 0.5;                 // m/s² on the speed target (lean ≤ 2.9°)
     static constexpr double kDriveJerk = 2.0;                  // m/s³: full accel in 0.25 s
     static constexpr double kDriveTau = 0.5;                   // s, speed target approach
     static constexpr double kMaxPosLead = 0.15;                // m, position target vs robot while driving
-    static constexpr double kTurnRateMax = 30.0 * M_PI / 180.0; // rad/s on the heading target (60 until 2026-12-23)
+    static constexpr double kTurnRateMax = 45.0 * M_PI / 180.0; // rad/s on the heading target (60 until 2026-12-23, 30 until 2026-12-25)
+    // Hard reversal (user, 2026-12-25): if the drive direction flips while the wheels move
+    // faster than kStopFirstSpeed, stop completely (heading held) before continuing: speed
+    // target 0 until |speed| < kStoppedSpeed for kStoppedTime; the hold point is then where
+    // it stopped.
+    static constexpr double kStopFirstSpeed = 0.15;   // m/s
+    // Low speed (user, 2026-12-25): with |speed| and |speed target| below kSpotTurnSpeed the
+    // robot always faces the stick direction nose first, turning on the spot while more than
+    // kSpotTurnEnter off, driving off once within kSpotTurnExit.
+    static constexpr double kSpotTurnSpeed = 0.15;    // m/s
+    static constexpr double kSpotTurnEnter = 30.0 * M_PI / 180.0;
+    static constexpr double kSpotTurnExit = 10.0 * M_PI / 180.0;
+    static constexpr double kJerkFFTau = 0.05;        // s, smoothing of the jerk feed-forward
+    // Backing up from slow (user, 2026-12-26): stick within kBackUpEnter of straight back from
+    // the robot → reverse instead of turning round; stays reversing while within kBackUpStay.
+    static constexpr double kBackUpEnter = 10.0 * M_PI / 180.0;
+    static constexpr double kBackUpStay = 25.0 * M_PI / 180.0;
+    static constexpr double kStoppedSpeed = 0.05;     // m/s
+    static constexpr double kStoppedTime = 0.15;      // s (0.3 until the faster stop below)
+    // Braking during that stop (2026-12-25, user: a sudden reversal means stop fast). Normal
+    // stops (stick released) keep kDriveAccel/kDriveJerk/kDriveTau. 1.0 m/s² needs ~6° of lean.
+    static constexpr double kStopDecel = 1.0;         // m/s²
+    static constexpr double kStopJerk = 4.0;          // m/s³ (D term sees jerk/g: ≤ 0.033 duty)
+    static constexpr double kStopTau = 0.15;          // s
     static constexpr double kSwitchToReverse = 100.0 * M_PI / 180.0;
     static constexpr double kSwitchToForward = 80.0 * M_PI / 180.0;
     // Feed-forwards so following a moving target doesn't need a big error:

@@ -381,28 +381,113 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
         {
             m_reverse = false;
         }
+        // From (near) standstill, always face the way to go, nose first (user, 2026-12-25):
+        // before, a slight roll forward or back decided between forward and reverse, and so
+        // which way it turned.
+        // Exception (user, 2026-12-26), to back out of tight spaces: stick within kBackUpEnter
+        // of straight back from the robot (robot frame) → back up; keeps backing while within
+        // kBackUpStay.
+        const bool slow = std::fabs(m_lastSpeed) < kSpotTurnSpeed && std::fabs(m_vTarget) < kSpotTurnSpeed;
+        if (slow && !m_stopFirst)
+        {
+            const double offBack = M_PI - off;   // 0 = stick straight back from the robot
+            m_reverse = m_reverse ? (offBack < kBackUpStay) : (offBack < kBackUpEnter);
+        }
+        if (m_reverse != m_prevReverse)
+        {
+            // Hard reversal (user, 2026-12-25): flipped while still moving → stop completely
+            // (heading held) before driving the other way. See the stop-first block below.
+            if (std::fabs(m_lastSpeed) > kStopFirstSpeed && !m_stopFirst)
+            {
+                m_stopFirst = true;
+                m_stoppedTime = 0.0;
+                g_myRobotNode->writeLog("Reversal at %.2f m/s: stopping first", m_lastSpeed);
+            }
+            m_prevReverse = m_reverse;
+        }
         const double travelDir = m_reverse ? stickDir + M_PI : stickDir;   // direction the nose points
         const double s = (mag - kStickDeadzone) / (1.0 - kStickDeadzone);
+        // Slow and facing more than kSpotTurnEnter away: turn on the spot (speed target 0)
+        // until within kSpotTurnExit, then drive off. The hold point is reset to where it is
+        // when it drives off, so the position term doesn't jump. Measured from the ACTUAL
+        // heading. While driving, speed × cos(error) as before.
+        const double travelErr = std::fabs(wrap(travelDir - h));
+        if (!m_spotTurn && slow && !m_stopFirst && travelErr > kSpotTurnEnter)
+        {
+            m_spotTurn = true;
+        }
+        else if (m_spotTurn && travelErr < kSpotTurnExit)
+        {
+            m_spotTurn = false;
+            if (xOk)
+            {
+                m_xRef = x;
+            }
+        }
         const double align = std::max(0.0, std::cos(wrap(travelDir - h)));
-        vDesired = (m_reverse ? -1.0 : 1.0) * kMaxDriveSpeed * s * align;
+        vDesired = m_spotTurn ? 0.0 : (m_reverse ? -1.0 : 1.0) * kMaxDriveSpeed * s * align;
 
-        // Heading target turns toward travelDir, rate-limited.
-        const double goal = m_headRef + wrap(m_fieldZero + travelDir - m_headRef);
-        const double step = std::clamp(goal - m_headRef, -kTurnRateMax * dt, kTurnRateMax * dt);
-        m_headRef += step;
-        m_headRefRate = step / dt;
+        // Heading target turns toward travelDir, rate-limited (held while stopping first).
+        if (!m_stopFirst)
+        {
+            const double goal = m_headRef + wrap(m_fieldZero + travelDir - m_headRef);
+            const double step = std::clamp(goal - m_headRef, -kTurnRateMax * dt, kTurnRateMax * dt);
+            m_headRef += step;
+            m_headRefRate = step / dt;
+        }
+    }
+    else
+    {
+        m_spotTurn = false;   // stick released (or a pivot test): the next deflection decides afresh
+    }
+    // Stop first (hard reversal): speed target to 0 until the wheels have really stopped
+    // (|speed| < kStoppedSpeed for kStoppedTime), whatever the stick does. Then the hold point
+    // becomes where it stopped, so it doesn't roll back to where the target ended and the
+    // position term doesn't jump when driving resumes.
+    if (m_stopFirst)
+    {
+        vDesired = 0.0;
+        if (std::fabs(m_lastSpeed) < kStoppedSpeed && std::fabs(m_vTarget) < 1e-3)
+        {
+            m_stoppedTime += dt;
+            if (m_stoppedTime >= kStoppedTime)
+            {
+                m_stopFirst = false;
+                m_stoppedTime = 0.0;
+                if (xOk)
+                {
+                    m_xRef = x;
+                }
+                g_myRobotNode->writeLog(m_recovering ? "Disturbance: stopped, continuing"
+                                                     : "Reversal: stopped, continuing");
+                m_recovering = false;
+            }
+        }
+        else
+        {
+            m_stoppedTime = 0.0;
+        }
     }
     // Speed target: acceleration ~ speed error (time constant kDriveTau), limited to
     // kDriveAccel, and the acceleration itself changes at most kDriveJerk (so the lean
     // target below ramps instead of stepping).
     if (!pivotDrive)
     {
-        const double aWanted = std::clamp((vDesired - m_vTarget) / kDriveTau, -kDriveAccel, kDriveAccel);
+        // Hard-reversal stop (m_stopFirst): brake harder (kStopDecel, kStopJerk) and with a short
+        // time constant, so the target reaches 0 about when the wheels do. With the normal
+        // values the target's exponential tail took ~3 s to reach 0 while the wheels had
+        // stopped in 0.6-1.5 s (run 20261225_192908: 3.0-4.2 s from flip to continuing).
+        const double tau = m_stopFirst ? kStopTau : kDriveTau;
+        const double aMax = m_stopFirst ? kStopDecel : kDriveAccel;
+        const double jMax = m_stopFirst ? kStopJerk : kDriveJerk;
+        const double aWanted = std::clamp((vDesired - m_vTarget) / tau, -aMax, aMax);
         const double aOld = m_aTarget;
-        m_aTarget += std::clamp(aWanted - m_aTarget, -kDriveJerk * dt, kDriveJerk * dt);
+        m_aTarget += std::clamp(aWanted - m_aTarget, -jMax * dt, jMax * dt);
         m_jTarget = (m_aTarget - aOld) / dt;
         m_vTarget += m_aTarget * dt;
-        if (std::fabs(m_vTarget) < 1e-4 && std::fabs(m_aTarget) < 1e-3 && vDesired == 0.0)
+        const double vSettle = m_stopFirst ? 2e-3 : 1e-4;
+        const double aSettle = m_stopFirst ? 2e-2 : 1e-3;
+        if (std::fabs(m_vTarget) < vSettle && std::fabs(m_aTarget) < aSettle && vDesired == 0.0)
         {
             m_vTarget = m_aTarget = 0.0;   // settle exactly
         }
@@ -421,16 +506,76 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
     constexpr double g = 9.81;
     m_leanFF = std::atan(m_aTarget / g);
     m_pTerm = kP * (tilt_error - m_leanFF);
-    m_dTerm = kD * (tilt_rate - m_jTarget / g);
+    // The jerk limiter switches between ±max jerk from one cycle to the next; fed straight
+    // into the D term that stepped the duty by up to kD·2·jMax/g (0.03-0.065) in 5 ms, felt
+    // as a shudder (run 20261225_191008). Smoothed over kJerkFFTau.
+    m_jFilt += (m_jTarget - m_jFilt) * std::min(1.0, dt / kJerkFFTau);
+    m_dTerm = kD * (tilt_rate - m_jFilt / g);
 
     double vL = 0.0, vR = 0.0;
     const bool spdOk = getWheelSpeeds(vL, vR);
     const double vRaw = spdOk ? kV * (0.5 * (vL + vR) - m_vTarget) : 0.0;   // 0 if encoders stale
     if (spdOk)
     {
+        // Runaway guard. Time over kRunawaySpeed is not counted while the robot is braking
+        // (|speed| fell by kRunawayBrakeDrop over the last kRunawayHistory cycles): run
+        // 20261225_191653 tripped while braking from -0.74 to -0.62 m/s after a reversal,
+        // because the target had already ramped back to 0. A real runaway keeps speeding up
+        // (12-21: steadily to -0.69 m/s in 2.5 s) and still trips at the same moment. An error
+        // over kRunawayHardSpeed trips after kRunawayTime regardless.
         m_lastSpeed = 0.5 * (vL + vR);
-        m_runawayTime = (std::fabs(m_lastSpeed - m_vTarget) > kRunawaySpeed) ? m_runawayTime + dt : 0.0;
-        m_runaway = m_runawayTime >= kRunawayTime;
+        m_speedHist[m_speedHistIdx] = m_lastSpeed;
+        m_speedHistIdx = (m_speedHistIdx + 1) % kRunawayHistory;   // now points at the oldest
+        if (m_speedHistCount < kRunawayHistory)
+        {
+            ++m_speedHistCount;
+        }
+        const double vOld = m_speedHist[m_speedHistIdx];
+        const bool braking = m_speedHistCount == kRunawayHistory && m_lastSpeed * vOld > 0.0 &&
+                             std::fabs(m_lastSpeed) < std::fabs(vOld) - kRunawayBrakeDrop;
+        const double err = std::fabs(m_lastSpeed - m_vTarget);
+        if (err > kRunawaySpeed)
+        {
+            if (!braking)
+            {
+                m_runawayTime += dt;
+            }
+        }
+        else
+        {
+            m_runawayTime = 0.0;
+        }
+        m_runawayHardTime = (err > kRunawayHardSpeed) ? m_runawayHardTime + dt : 0.0;
+        // Two stages (2026-12-26). Run 20261226_171810: a bump knocked the robot back while the
+        // stick still asked for +0.44 m/s; it drove backward to catch itself (correct, err
+        // +1.5°), the guard saw -0.3 vs +0.44 and cut the motors, and it fell hard.
+        //  1. First trip: treat it as a disturbance. Speed and position targets jump to what
+        //     the robot is actually doing, then a stop like a hard reversal (kStopDecel,
+        //     heading held, stick ignored until the wheels have stopped).
+        //  2. Tripping again during that recovery, or the hard limit: stop balancing.
+        // Cost: a real runaway (12-21) is caught ~0.4 s later (~-0.8 instead of -0.69 m/s).
+        const bool soft = m_runawayTime >= kRunawayTime;
+        const bool hard = m_runawayHardTime >= kRunawayTime;
+        if (hard || (soft && m_recovering))
+        {
+            m_runaway = true;
+        }
+        else if (soft)
+        {
+            stopPivot("speed disturbance");
+            g_myRobotNode->writeLog("Speed disturbance: %.2f m/s vs target %.2f; targets reset, stopping",
+                                    m_lastSpeed, m_vTarget);
+            m_recovering = true;
+            m_stopFirst = true;
+            m_stoppedTime = 0.0;
+            m_vTarget = m_lastSpeed;
+            m_aTarget = 0.0;
+            if (xOk)
+            {
+                m_xRef = x;
+            }
+            m_runawayTime = 0.0;
+        }
     }
     const double xRaw = xOk ? std::clamp(kX * (x - m_xRef), -kMaxPositionTerm, kMaxPositionTerm) : 0.0;
 
@@ -850,8 +995,16 @@ void BalanceDrive::resetDriveTargets()
     m_aTarget = m_jTarget = m_leanFF = 0.0;
     m_runaway = false;
     m_runawayTime = 0.0;
+    m_runawayHardTime = 0.0;
+    m_speedHistCount = 0;
     m_headRefRate = 0.0;
     m_reverse = false;
+    m_prevReverse = false;
+    m_stopFirst = false;
+    m_stoppedTime = 0.0;
+    m_spotTurn = false;
+    m_jFilt = 0.0;
+    m_recovering = false;
 }
 
 void BalanceDrive::setFieldForward()
