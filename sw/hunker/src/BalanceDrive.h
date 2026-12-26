@@ -125,6 +125,16 @@ private:
     double m_pivotRate = 0.0;             // rad/s, current turn rate (unsigned)
     double m_pivotHeading0 = 0.0;         // gyro heading when the test started
     void stopPivot(const char* why);
+    int m_speedLevel = 1;                 // 1..kNumSpeedLevels (D-pad up/down)
+    int m_capLevel = 1;                   // level used for duty cap / runaway guard (lags a step down)
+    std::chrono::steady_clock::time_point m_lastLevelPress{};
+    bool m_levelPressed = false;          // any D-pad up/down press since start
+    double levelTopSpeed() const { return kLevelSpeed[m_speedLevel - 1]; }
+    double levelAccel() const { return kLevelAccel[m_speedLevel - 1]; }
+    double capDuty() const { return kLevelDutyCap[m_capLevel - 1]; }
+    // Runaway guard thresholds scale with the cap level's top speed (level 1: 0.6 / 1.0 as before).
+    double runawaySoft() const { return std::max(kRunawaySpeed, 1.2 * kLevelSpeed[m_capLevel - 1]); }
+    double runawayHard() const { return std::max(kRunawayHardSpeed, 2.0 * kLevelSpeed[m_capLevel - 1]); }
     bool m_driving = false;               // last heartbeat enabled the SPARKs
 
     void logTilt();   // 10 lines/s, in every state
@@ -255,6 +265,21 @@ public:
     void setDriveStick(double right, double up);   // -1..1, + = right / + = up (away from the driver)
     void setFieldForward();                        // View: current heading = field forward
 
+    // Speed levels (user, 2026-12-26): D-pad up/down. A press more than kLevelPressWindow
+    // after the previous one only rumbles the current level (pulses = level); within the
+    // window each press moves one level and rumbles the new one. Starts at level 1 at every
+    // program start. A level sets top speed, acceleration (the hard-reversal stop brakes at
+    // 2×), duty cap and the runaway guard's thresholds together. When the level goes DOWN
+    // while fast, the duty cap and guard keep the higher level's values until the speed is
+    // within the lower level (so the cap never drops below what the current speed needs).
+    void speedLevelPress(int dir);                 // +1 = up, -1 = down
+    int speedLevel() const { return m_speedLevel; }
+    static constexpr int kNumSpeedLevels = 5;
+    static constexpr double kLevelSpeed[kNumSpeedLevels] = {0.5, 0.75, 1.0, 1.25, 1.5};      // m/s
+    static constexpr double kLevelAccel[kNumSpeedLevels] = {0.5, 0.6, 0.75, 0.9, 1.0};       // m/s²
+    static constexpr double kLevelDutyCap[kNumSpeedLevels] = {0.15, 0.20, 0.25, 0.30, 0.35};
+    static constexpr double kLevelPressWindow = 10.0;   // s
+
     // Pivot test (2026-12-25): measures the gyro's scale at the balance pose. While balancing,
     // D-pad left/right turns the robot kPivotTurns full turns about its LEFT wheel: the right
     // wheel drives forward around it for a left turn, backward for a right turn, so left then
@@ -315,6 +340,10 @@ public:
     static constexpr double kStopDecel = 1.0;         // m/s²
     static constexpr double kStopJerk = 4.0;          // m/s³ (D term sees jerk/g: ≤ 0.033 duty)
     static constexpr double kStopTau = 0.15;          // s
+    // While stopping (2026-12-26): speed target kept within kStopLead of the actual speed, and
+    // the outer-loop lean cap raised by kStopLeanPerLevel per speed level above 1.
+    static constexpr double kStopLead = 0.3;                          // m/s
+    static constexpr double kStopLeanPerLevel = 1.0 * M_PI / 180.0;   // rad per level
     static constexpr double kSwitchToReverse = 100.0 * M_PI / 180.0;
     static constexpr double kSwitchToForward = 80.0 * M_PI / 180.0;
     // Feed-forwards so following a moving target doesn't need a big error:

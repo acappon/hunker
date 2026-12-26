@@ -674,6 +674,10 @@ void RobotNode::joy_callback(const sensor_msgs::msg::Joy::SharedPtr msg)
     const double dpadX = msg->axes.size() > 7 ? msg->axes[7] : 0.0;
     m_joy_buttons[JOY_DPAD_LEFT] = dpadX > 0.5;
     m_joy_buttons[JOY_DPAD_RIGHT] = dpadX < -0.5;
+    // D-pad axis 8 is up/down, + = UP (same convention as the sticks' Y axes).
+    const double dpadY = msg->axes.size() > 8 ? msg->axes[8] : 0.0;
+    m_joy_buttons[JOY_DPAD_UP] = dpadY > 0.5;
+    m_joy_buttons[JOY_DPAD_DOWN] = dpadY < -0.5;
 
     // Latch presses (button went down) for the slower safety timer.
     for (int i = 0; i < NUMBER_OF_JOY_BUTTONS; ++i)

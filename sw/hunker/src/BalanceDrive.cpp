@@ -425,7 +425,7 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
             }
         }
         const double align = std::max(0.0, std::cos(wrap(travelDir - h)));
-        vDesired = m_spotTurn ? 0.0 : (m_reverse ? -1.0 : 1.0) * kMaxDriveSpeed * s * align;
+        vDesired = m_spotTurn ? 0.0 : (m_reverse ? -1.0 : 1.0) * levelTopSpeed() * s * align;
 
         // Heading target turns toward travelDir, rate-limited (held while stopping first).
         if (!m_stopFirst)
@@ -478,7 +478,8 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
         // values the target's exponential tail took ~3 s to reach 0 while the wheels had
         // stopped in 0.6-1.5 s (run 20261225_192908: 3.0-4.2 s from flip to continuing).
         const double tau = m_stopFirst ? kStopTau : kDriveTau;
-        const double aMax = m_stopFirst ? kStopDecel : kDriveAccel;
+        // kStopDecel (1.0) is level 1's stop; higher levels brake at 2× their acceleration.
+        const double aMax = m_stopFirst ? std::max(kStopDecel, 2.0 * levelAccel()) : levelAccel();
         const double jMax = m_stopFirst ? kStopJerk : kDriveJerk;
         const double aWanted = std::clamp((vDesired - m_vTarget) / tau, -aMax, aMax);
         const double aOld = m_aTarget;
@@ -492,7 +493,29 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
             m_vTarget = m_aTarget = 0.0;   // settle exactly
         }
     }
+    // Hard-reversal stop at speed (run 20261226_182058, level 4 from 1.32 m/s): the target
+    // reached 0 in 0.8 s while the robot was still at 0.6 m/s, so the braking-lean
+    // feed-forward ended and only the (capped) outer terms braked; then the position term
+    // pulled it ~0.5 m back to where the target had stopped: 4-6 s from flip to continuing.
+    // Now, while stopping: the speed target stays within kStopLead of the actual speed (so
+    // the decel feed-forward keeps acting while the robot is still fast), and the position
+    // target follows the robot (no pull-back; it holds where it actually stops).
+    if (m_stopFirst && m_lastSpeed != 0.0)
+    {
+        if (m_lastSpeed > 0.0)
+        {
+            m_vTarget = std::clamp(m_vTarget, std::max(0.0, m_lastSpeed - kStopLead), m_lastSpeed);
+        }
+        else
+        {
+            m_vTarget = std::clamp(m_vTarget, m_lastSpeed, std::min(0.0, m_lastSpeed + kStopLead));
+        }
+    }
     m_xRef += m_vTarget * dt;
+    if (m_stopFirst && xOk)
+    {
+        m_xRef = x;
+    }
     // The moving position target may lead or trail the robot by at most kMaxPosLead, so it
     // can't pile on while the robot is still getting going (run 14:37: it backed up).
     if (xOk && (vDesired != 0.0 || m_vTarget != 0.0))
@@ -524,6 +547,18 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
         // (12-21: steadily to -0.69 m/s in 2.5 s) and still trips at the same moment. An error
         // over kRunawayHardSpeed trips after kRunawayTime regardless.
         m_lastSpeed = 0.5 * (vL + vR);
+        // Duty cap / guard level: follows the speed level up at once, down one step at a
+        // time once both the speed and its target fit the lower level.
+        if (m_capLevel < m_speedLevel)
+        {
+            m_capLevel = m_speedLevel;
+        }
+        while (m_capLevel > m_speedLevel &&
+               std::fabs(m_lastSpeed) < kLevelSpeed[m_capLevel - 2] + 0.05 &&
+               std::fabs(m_vTarget) < kLevelSpeed[m_capLevel - 2] + 0.05)
+        {
+            --m_capLevel;
+        }
         m_speedHist[m_speedHistIdx] = m_lastSpeed;
         m_speedHistIdx = (m_speedHistIdx + 1) % kRunawayHistory;   // now points at the oldest
         if (m_speedHistCount < kRunawayHistory)
@@ -534,7 +569,7 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
         const bool braking = m_speedHistCount == kRunawayHistory && m_lastSpeed * vOld > 0.0 &&
                              std::fabs(m_lastSpeed) < std::fabs(vOld) - kRunawayBrakeDrop;
         const double err = std::fabs(m_lastSpeed - m_vTarget);
-        if (err > kRunawaySpeed)
+        if (err > runawaySoft())
         {
             if (!braking)
             {
@@ -545,7 +580,7 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
         {
             m_runawayTime = 0.0;
         }
-        m_runawayHardTime = (err > kRunawayHardSpeed) ? m_runawayHardTime + dt : 0.0;
+        m_runawayHardTime = (err > runawayHard()) ? m_runawayHardTime + dt : 0.0;
         // Two stages (2026-12-26). Run 20261226_171810: a bump knocked the robot back while the
         // stick still asked for +0.44 m/s; it drove backward to catch itself (correct, err
         // +1.5°), the guard saw -0.3 vs +0.44 and cut the motors, and it fell hard.
@@ -585,11 +620,15 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
     // other way, which grows the speed error (run 15:17, 2026-12-20: after a turn it ran
     // backward at 0.7 m/s for 1 m, V+X = -0.20 vs P = +0.11). Same controller below the cap.
     const double outer = vRaw + xRaw;
-    const double outerCapped = std::clamp(outer, -kP * kMaxOuterLean, kP * kMaxOuterLean);
+    // While stopping from a hard reversal the cap grows with the speed level (3° at level 1,
+    // +1° per level), so the speed term can ask for more braking lean at higher speeds.
+    const double leanCap = m_stopFirst ? kMaxOuterLean + (m_speedLevel - 1) * kStopLeanPerLevel : kMaxOuterLean;
+    const double outerCapped = std::clamp(outer, -kP * leanCap, kP * leanCap);
     const double share = (outer != 0.0) ? outerCapped / outer : 1.0;
     m_vTerm = vRaw * share + kSpeedFF * m_vTarget;
     m_xTerm = xRaw * share;
-    double balance_output = std::clamp(m_pTerm + m_dTerm + m_vTerm + m_xTerm, -kMaxOutput, kMaxOutput);
+    const double cap = capDuty();   // kMaxOutput/kDutyLimit at level 1
+    double balance_output = std::clamp(m_pTerm + m_dTerm + m_vTerm + m_xTerm, -cap, cap);
 
     // No fresh, valid IMU data, or tilted past the cutoff: never balance on it.
     // Robot::periodic() leaves BALANCING in both cases; this is a second line of defence.
@@ -633,8 +672,8 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
     const double fricL = kFriction * std::tanh(fwdL / kFrictionWidth);
     const double fricR = kFriction * std::tanh(fwdR / kFrictionWidth);
 
-    m_dutyR = std::clamp(-(fwdR + fricR), -kDutyLimit, kDutyLimit);
-    m_dutyL = std::clamp(fwdL + fricL, -kDutyLimit, kDutyLimit);
+    m_dutyR = std::clamp(-(fwdR + fricR), -cap, cap);
+    m_dutyL = std::clamp(fwdL + fricL, -cap, cap);
 }
 
 // Mean ground position from the encoder positions (motor rotations). Forward = left +,
@@ -1063,4 +1102,30 @@ void BalanceDrive::stopPivot(const char* why)
     g_myRobotNode->requestRumble(3);
     m_pivotDir = 0;
     m_pivotRate = 0.0;
+}
+
+void BalanceDrive::speedLevelPress(int dir)
+{
+    const auto now = std::chrono::steady_clock::now();
+    const bool recent = m_levelPressed &&
+                        std::chrono::duration<double>(now - m_lastLevelPress).count() <= kLevelPressWindow;
+    m_lastLevelPress = now;
+    m_levelPressed = true;
+    if (recent)
+    {
+        m_speedLevel = std::clamp(m_speedLevel + dir, 1, kNumSpeedLevels);
+        if (m_speedLevel > m_capLevel)
+        {
+            m_capLevel = m_speedLevel;
+        }
+        g_myRobotNode->writeLog("Speed level %d: top speed %.2f m/s, accel %.2f m/s², duty cap %.2f (D-pad %s)",
+                                m_speedLevel, levelTopSpeed(), levelAccel(), kLevelDutyCap[m_speedLevel - 1],
+                                dir > 0 ? "UP" : "DOWN");
+    }
+    else
+    {
+        g_myRobotNode->writeLog("Speed level is %d (D-pad %s: press again within %.0f s to change)",
+                                m_speedLevel, dir > 0 ? "UP" : "DOWN", kLevelPressWindow);
+    }
+    g_myRobotNode->setRumble(m_speedLevel);
 }

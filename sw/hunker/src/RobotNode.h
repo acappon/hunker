@@ -59,6 +59,8 @@ public:
         JOY_R3,
         JOY_DPAD_LEFT,    // D-pad (axis 7, + = left); treated as buttons (2026-12-25)
         JOY_DPAD_RIGHT,
+        JOY_DPAD_UP,      // D-pad axis 8, + = up (2026-12-26)
+        JOY_DPAD_DOWN,
         NUMBER_OF_JOY_BUTTONS,
     } JOY_BUTTONS;
     bool m_joy_buttons[NUMBER_OF_JOY_BUTTONS] = {};     // current state, from the last /joy message
@@ -79,6 +81,7 @@ public:
     // Call with m_stateMutex held, e.g. from the control cycle.
     // Queue n short rumble pulses (one per 500 ms, played by the safety timer).
     void requestRumble(int pulses = 1) { m_rumblePulses += pulses; }
+    void setRumble(int pulses) { m_rumblePulses = pulses; }   // replaces pending pulses (counts)
 
     bool isControllerLinkOk() const { return m_linkProbe.secondsSinceLastReply() <= kLinkStaleSec; }
     double controllerLinkAgeSec() const { return m_linkProbe.secondsSinceLastReply(); }

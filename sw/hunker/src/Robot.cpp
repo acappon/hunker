@@ -122,6 +122,12 @@ void Robot::periodic()
     const bool pressedView = g_myRobotNode->takeButtonPress(RobotNode::JOY_BACK);    // View (⧉)
     const bool pressedDpadL = g_myRobotNode->takeButtonPress(RobotNode::JOY_DPAD_LEFT);
     const bool pressedDpadR = g_myRobotNode->takeButtonPress(RobotNode::JOY_DPAD_RIGHT);
+    const bool pressedDpadU = g_myRobotNode->takeButtonPress(RobotNode::JOY_DPAD_UP);
+    const bool pressedDpadD = g_myRobotNode->takeButtonPress(RobotNode::JOY_DPAD_DOWN);
+    if (pressedDpadU || pressedDpadD)
+    {
+        m_myBalanceDrive.speedLevelPress(pressedDpadU ? +1 : -1);   // any state
+    }
 
     if (pressedDpadL || pressedDpadR)
     {
