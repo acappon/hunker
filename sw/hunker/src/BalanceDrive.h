@@ -116,6 +116,8 @@ private:
     bool m_spotTurn = false;              // low speed: turning on the spot before driving off
     double m_jFilt = 0.0;                 // m/s³, smoothed m_jTarget for the D term
     bool m_recovering = false;            // runaway guard stage 1: stopping after a disturbance
+    int m_stopDir = 0;                    // direction of travel when the stop began (+1/-1, 0 = not yet)
+    bool m_stopBraked = false;            // stop: speed has reached 0 (no more target tracking)
     double m_fieldZero = 0.0;             // heading that counts as field "forward"
     bool m_fieldZeroValid = false;
     void resetDriveTargets();
@@ -133,7 +135,10 @@ private:
     double levelAccel() const { return kLevelAccel[m_speedLevel - 1]; }
     double capDuty() const { return kLevelDutyCap[m_capLevel - 1]; }
     // Runaway guard thresholds scale with the cap level's top speed (level 1: 0.6 / 1.0 as before).
-    double runawaySoft() const { return std::max(kRunawaySpeed, 1.2 * kLevelSpeed[m_capLevel - 1]); }
+    // Soft threshold from the TARGET speed (2026-12-26): 0.6 m/s at standstill at any level.
+    // It was max(0.6, 1.2 × top speed), i.e. 1.2 m/s at level 3 even when standing still, so a
+    // runaway from a stop got to -1.27 m/s before it was caught (run 20261226_190200).
+    double runawaySoft() const { return kRunawaySpeed + kRunawayPerTarget * std::fabs(m_vTarget); }
     double runawayHard() const { return std::max(kRunawayHardSpeed, 2.0 * kLevelSpeed[m_capLevel - 1]); }
     bool m_driving = false;               // last heartbeat enabled the SPARKs
 
@@ -179,7 +184,14 @@ public:
 private:
     static constexpr double kTiltFilterTau = 1.0;    // s (0.3 with axle-accel compensation fell over, 2026-12-20)
     static constexpr double kAccelFwdTau = 0.05;     // s, smoothing of d/dt wheel speed
-    double m_aFwd = 0.0;            // m/s², forward acceleration from the wheel encoders
+    double m_aFwd = 0.0;            // m/s², wheel (ground) acceleration over the last 0.2 s
+    double m_accelGatedTime = 0.0;  // s of accel samples skipped because the robot accelerated
+    // Accel correction of the tilt filter is skipped while |wheel or target acceleration| is
+    // above this, or while braking in a hard-reversal stop.
+    static constexpr double kAccelGateWheel = 0.3;   // m/s²
+    static constexpr double kAccelStaleSec = 0.5;    // s without accel samples → estimate invalid
+    static constexpr double kGravity = 9.81;         // m/s²
+    long m_badAccelSamples = 0;                      // implausible accel samples skipped
     double m_vPrev = 0.0;
     bool m_vPrevValid = false;
     double m_accComp[3] = {1.0, 0.0, 0.0};   // compensated accel direction (≈ up)
@@ -307,6 +319,7 @@ public:
     static constexpr double kRunawaySpeed = 0.6;   // m/s
     static constexpr double kRunawayTime = 0.2;    // s
     static constexpr double kRunawayHardSpeed = 1.0;   // m/s: trips even while braking
+    static constexpr double kRunawayPerTarget = 0.6;   // soft threshold grows by this × |target speed|
     static constexpr int kRunawayHistory = 40;         // cycles (0.2 s) to judge braking
     static constexpr double kRunawayBrakeDrop = 0.02;  // m/s fall in |speed| over that = braking
     static_assert(kRunawayHistory == 40, "m_speedHist is sized 40");
@@ -338,8 +351,11 @@ public:
     // Braking during that stop (2026-12-25, user: a sudden reversal means stop fast). Normal
     // stops (stick released) keep kDriveAccel/kDriveJerk/kDriveTau. 1.0 m/s² needs ~6° of lean.
     static constexpr double kStopDecel = 1.0;         // m/s²
-    static constexpr double kStopJerk = 4.0;          // m/s³ (D term sees jerk/g: ≤ 0.033 duty)
-    static constexpr double kStopTau = 0.15;          // s
+    static constexpr double kStopJerk = 12.0;         // m/s³, top of kLevelStopJerk (was a flat 4, then a flat 12)
+    // Stop jerk per speed level (2026-12-26): a flat 12 pushed level-1 stops onto the 0.15
+    // duty cap (felt as shudder) without shortening level-3 stops.
+    static constexpr double kLevelStopJerk[5] = {6.0, 8.0, 10.0, 12.0, 12.0};   // m/s³
+    static constexpr double kStopTau = 0.25;          // s: braking tapers off over the last ~this (0.15 until 2026-12-26: still braking hard at 0, then a rebound)
     // While stopping (2026-12-26): speed target kept within kStopLead of the actual speed, and
     // the outer-loop lean cap raised by kStopLeanPerLevel per speed level above 1.
     static constexpr double kStopLead = 0.3;                          // m/s

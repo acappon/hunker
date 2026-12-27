@@ -168,18 +168,29 @@ void BalanceDrive::stepTiltFilter()
     correctedAccel(a);
     correctedGyro(w);
     const double an = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
-    // Both streams must be live: /imu (0x2A, gyro) and /imu/accel (since 2026-12-23 separate).
-    if (!g_myRobotNode->isImuFresh(0.1) || g_myRobotNode->accelAgeSec() > 0.1 || !(an > 1.0) ||
-        !std::isfinite(an) || !std::isfinite(w[0] + w[1] + w[2]))
+    // The gyro (/imu, 0x2A) must be live; it carries the estimate. The accelerometer
+    // (/imu/accel) only corrects it: a bad or missing accel sample just skips the correction.
+    // (Until 2026-12-26 one accel sample under 1 m/s² invalidated the whole estimate, which
+    // stopped balancing mid-stop and dropped the robot: run 20261226_191406, 55.27 s; the
+    // re-start then took its direction from that same bad sample.) Only an accelerometer
+    // silent for kAccelStaleSec invalidates it.
+    if (!g_myRobotNode->isImuFresh(0.1) || !std::isfinite(w[0] + w[1] + w[2]) ||
+        g_myRobotNode->accelAgeSec() > kAccelStaleSec)
     {
         m_upValid = false;   // next good sample restarts from the accelerometer
         return;
     }
-    const double am[3] = {a[0] / an, a[1] / an, a[2] / an};
+    const bool accelOk = std::isfinite(an) && an > 0.5 * kGravity && an < 1.5 * kGravity &&
+                         g_myRobotNode->accelAgeSec() <= 0.1;
+    const double am[3] = {accelOk ? a[0] / an : 0.0, accelOk ? a[1] / an : 0.0, accelOk ? a[2] / an : 0.0};
     const uint64_t accelSeq = g_myRobotNode->m_accel_seq;
 
     if (!m_upValid)
     {
+        if (!accelOk)
+        {
+            return;   // (re)start only from a plausible accelerometer sample
+        }
         for (int i = 0; i < 3; ++i)
         {
             m_up[i] = am[i];
@@ -207,13 +218,30 @@ void BalanceDrive::stepTiltFilter()
     // under it. Don't.)
     // Only a NEW accel sample corrects, weighted by the time since the previous one, so the
     // time constant stays kTiltFilterTau whatever the accelerometer's report rate is.
-    if (accelSeq != m_lastAccelSeq)
+    if (accelSeq != m_lastAccelSeq && !accelOk)
+    {
+        m_lastAccelSeq = accelSeq;   // skip a bad sample (keep its time out of the next weight)
+        m_lastAccelTime = t;
+        ++m_badAccelSamples;
+    }
+    else if (accelSeq != m_lastAccelSeq)
     {
         const double dtA = std::min(std::chrono::duration<double>(t - m_lastAccelTime).count(), 0.05);
         m_lastAccelSeq = accelSeq;
         m_lastAccelTime = t;
         m_accelNormAvg += (an - m_accelNormAvg) * (dtA / kAccelNormTau);
-        if (std::fabs(an - m_accelNormAvg) < kAccelGate * m_accelNormAvg)
+        // Also skip while the robot accelerates or brakes (2026-12-26). The accelerometer
+        // can't tell acceleration from tilt: run 20261226_190200 braked at ~1.5-2 m/s² for
+        // ~1 s and the filter ended ~5° off; the robot then leaned back ~3-5° while the
+        // filter said upright, and rolled backward, speeding up for 2.6 s (a steady
+        // acceleration keeps feeding the same error). Gyro-only meanwhile: < 1° in a few s.
+        const bool accelerating = std::max(std::fabs(m_aFwd), std::fabs(m_aTarget)) > kAccelGateWheel ||
+                                  (m_stopFirst && !m_stopBraked);
+        if (accelerating)
+        {
+            m_accelGatedTime += dtA;
+        }
+        else if (std::fabs(an - m_accelNormAvg) < kAccelGate * m_accelNormAvg)
         {
             const double k = dtA / kTiltFilterTau;
             for (int i = 0; i < 3; ++i)
@@ -461,6 +489,8 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
                 g_myRobotNode->writeLog(m_recovering ? "Disturbance: stopped, continuing"
                                                      : "Reversal: stopped, continuing");
                 m_recovering = false;
+                m_stopDir = 0;
+                m_stopBraked = false;
             }
         }
         else
@@ -480,14 +510,14 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
         const double tau = m_stopFirst ? kStopTau : kDriveTau;
         // kStopDecel (1.0) is level 1's stop; higher levels brake at 2× their acceleration.
         const double aMax = m_stopFirst ? std::max(kStopDecel, 2.0 * levelAccel()) : levelAccel();
-        const double jMax = m_stopFirst ? kStopJerk : kDriveJerk;
+        const double jMax = m_stopFirst ? kLevelStopJerk[m_speedLevel - 1] : kDriveJerk;
         const double aWanted = std::clamp((vDesired - m_vTarget) / tau, -aMax, aMax);
         const double aOld = m_aTarget;
         m_aTarget += std::clamp(aWanted - m_aTarget, -jMax * dt, jMax * dt);
         m_jTarget = (m_aTarget - aOld) / dt;
         m_vTarget += m_aTarget * dt;
-        const double vSettle = m_stopFirst ? 2e-3 : 1e-4;
-        const double aSettle = m_stopFirst ? 2e-2 : 1e-3;
+        const double vSettle = m_stopFirst ? 1e-2 : 1e-4;   // stop: snap to 0 sooner (longer taper)
+        const double aSettle = m_stopFirst ? 5e-2 : 1e-3;
         if (std::fabs(m_vTarget) < vSettle && std::fabs(m_aTarget) < aSettle && vDesired == 0.0)
         {
             m_vTarget = m_aTarget = 0.0;   // settle exactly
@@ -500,9 +530,25 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
     // Now, while stopping: the speed target stays within kStopLead of the actual speed (so
     // the decel feed-forward keeps acting while the robot is still fast), and the position
     // target follows the robot (no pull-back; it holds where it actually stops).
-    if (m_stopFirst && m_lastSpeed != 0.0)
+    // Only while still BRAKING in the original direction (run 20261226_184733, 82-85 s:
+    // applied both ways, the clamp dragged the target after the robot's overshoot past 0, and
+    // it rocked ±13° / ±0.9 m/s for 3 s). Once the speed reaches 0 the stop is "braked": the
+    // target stays at 0, the lean cap is back to normal and it holds where it stopped.
+    if (m_stopFirst && !m_stopBraked)
     {
-        if (m_lastSpeed > 0.0)
+        if (m_stopDir == 0)
+        {
+            m_stopDir = (m_lastSpeed >= 0.0) ? 1 : -1;
+        }
+        if (m_lastSpeed * m_stopDir <= kStoppedSpeed)
+        {
+            m_stopBraked = true;
+            if (xOk)
+            {
+                m_xRef = x;   // hold where it actually stopped
+            }
+        }
+        else if (m_stopDir > 0)
         {
             m_vTarget = std::clamp(m_vTarget, std::max(0.0, m_lastSpeed - kStopLead), m_lastSpeed);
         }
@@ -511,8 +557,9 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
             m_vTarget = std::clamp(m_vTarget, m_lastSpeed, std::min(0.0, m_lastSpeed + kStopLead));
         }
     }
+    const bool stopBraking = m_stopFirst && !m_stopBraked;
     m_xRef += m_vTarget * dt;
-    if (m_stopFirst && xOk)
+    if (stopBraking && xOk)
     {
         m_xRef = x;
     }
@@ -566,6 +613,9 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
             ++m_speedHistCount;
         }
         const double vOld = m_speedHist[m_speedHistIdx];
+        // Wheel (ground) acceleration over the last kRunawayHistory cycles, for the tilt
+        // filter's accel gate (and the run log's a_fwd column).
+        m_aFwd = (m_speedHistCount == kRunawayHistory) ? (m_lastSpeed - vOld) / (kRunawayHistory * dt) : 0.0;
         const bool braking = m_speedHistCount == kRunawayHistory && m_lastSpeed * vOld > 0.0 &&
                              std::fabs(m_lastSpeed) < std::fabs(vOld) - kRunawayBrakeDrop;
         const double err = std::fabs(m_lastSpeed - m_vTarget);
@@ -622,7 +672,7 @@ void BalanceDrive::update(double addLeftControl, double addRightControl)
     const double outer = vRaw + xRaw;
     // While stopping from a hard reversal the cap grows with the speed level (3° at level 1,
     // +1° per level), so the speed term can ask for more braking lean at higher speeds.
-    const double leanCap = m_stopFirst ? kMaxOuterLean + (m_speedLevel - 1) * kStopLeanPerLevel : kMaxOuterLean;
+    const double leanCap = (m_stopFirst && !m_stopBraked) ? kMaxOuterLean + (m_speedLevel - 1) * kStopLeanPerLevel : kMaxOuterLean;
     const double outerCapped = std::clamp(outer, -kP * leanCap, kP * leanCap);
     const double share = (outer != 0.0) ? outerCapped / outer : 1.0;
     m_vTerm = vRaw * share + kSpeedFF * m_vTarget;
@@ -1044,6 +1094,9 @@ void BalanceDrive::resetDriveTargets()
     m_spotTurn = false;
     m_jFilt = 0.0;
     m_recovering = false;
+    m_stopDir = 0;
+    m_stopBraked = false;
+    m_aFwd = 0.0;
 }
 
 void BalanceDrive::setFieldForward()
