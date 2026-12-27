@@ -192,6 +192,8 @@ private:
     static constexpr double kAccelStaleSec = 0.5;    // s without accel samples → estimate invalid
     static constexpr double kGravity = 9.81;         // m/s²
     long m_badAccelSamples = 0;                      // implausible accel samples skipped
+    std::chrono::steady_clock::time_point m_lastBadAccelLog{};
+    bool m_accelGated = false;                       // last new accel sample was ignored (accelerating)
     double m_vPrev = 0.0;
     bool m_vPrevValid = false;
     double m_accComp[3] = {1.0, 0.0, 0.0};   // compensated accel direction (≈ up)

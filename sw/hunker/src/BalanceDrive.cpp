@@ -223,6 +223,13 @@ void BalanceDrive::stepTiltFilter()
         m_lastAccelSeq = accelSeq;   // skip a bad sample (keep its time out of the next weight)
         m_lastAccelTime = t;
         ++m_badAccelSamples;
+        // Logged (at most once a second) so the run log shows when and how it happens:
+        // ~0 m/s² = free fall (fall, hop, jump), a wild value = more likely a link glitch.
+        if (std::chrono::duration<double>(t - m_lastBadAccelLog).count() >= 1.0)
+        {
+            m_lastBadAccelLog = t;
+            g_myRobotNode->writeLog("Accel sample skipped: |a| = %.2f m/s² (%ld so far)", an, m_badAccelSamples);
+        }
     }
     else if (accelSeq != m_lastAccelSeq)
     {
@@ -237,6 +244,7 @@ void BalanceDrive::stepTiltFilter()
         // acceleration keeps feeding the same error). Gyro-only meanwhile: < 1° in a few s.
         const bool accelerating = std::max(std::fabs(m_aFwd), std::fabs(m_aTarget)) > kAccelGateWheel ||
                                   (m_stopFirst && !m_stopBraked);
+        m_accelGated = accelerating;
         if (accelerating)
         {
             m_accelGatedTime += dtA;
@@ -924,6 +932,13 @@ void BalanceDrive::fillTelemetry(RunLogger::Row& r) const
     r.tiltAccelDeg = accelDirTilt() * kRadToDeg;
     r.tiltAccCompDeg = m_accCompValid ? std::asin(std::clamp(m_accComp[0], -1.0, 1.0)) * kRadToDeg : NAN;
     r.aFwd = m_aFwd;
+    {
+        double acc[3];
+        correctedAccel(acc);
+        r.accelNorm = std::sqrt(acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]);
+    }
+    r.accelGated = m_accelGated ? 1 : 0;
+    r.badAccel = m_badAccelSamples;
     double err = 0.0, errRate = 0.0;
     r.imuOk = getTiltError(err, errRate);
     r.errDeg = err * kRadToDeg;

@@ -45,6 +45,9 @@ public:
         double tiltAccelDeg = NAN;             // accelerometer direction alone, for comparison
         double tiltAccCompDeg = NAN;           // accel direction minus wheel-derived acceleration
         double aFwd = 0;                       // forward acceleration from the encoders, m/s²
+        double accelNorm = NAN;                // |accelerometer|, m/s² (≈ 9.8 at rest; ~0 in free fall)
+        int accelGated = 0;                    // 1 = tilt filter ignoring the accel (accelerating/braking)
+        long badAccel = 0;                     // implausible accel samples skipped so far (cumulative)
         double errDeg = 0, errRateDps = 0;     // balance error (+ = tipped forward), its rate
         double pTerm = 0, dTerm = 0, bal = 0;  // PD terms and clamped balance output (duty)
         double dutyL = 0, dutyR = 0;           // commanded (right is inverted: − = forward)
