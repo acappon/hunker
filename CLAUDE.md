@@ -359,7 +359,10 @@ To check it: `ip -details link show can0 | grep -E "state|bitrate"`. You should 
 - Safety guard: if no `/imu` message has arrived within 100 ms, `BalanceDrive` forces the balance term to 0, so only the joystick drives the wheels. Without this guard, a missing IMU gives tilt = 0 and therefore a constant −0.069 duty as soon as the robot is enabled.
 
 ## Backups
-- **SD card image, 2026-12-26 (latest):** driving tune (45°/s turns, stop-first reversals, spot turn and back-up from slow, two-stage runaway guard, `1b08711`, all pushed), balance point 21.07°. 5.83 GB, on the user's Ubuntu desktop:
+- **SD card image, 2026-12-26 evening (latest):** speed levels on the D-pad, braking tuned (no rocking, per-level jerk, taper), tilt filter accel gate and bad-sample tolerance, target-based runaway limit, AIRBORNE plan noted (`796ab6d`/`9b5c843`, all pushed), balance point ~20.7°. 5.84 GB, on the user's Ubuntu desktop:
+  `/mnt/EAGLEHEAD/acappon/Docs/Hunker_images/OrangePi5/20261226a_SpeedTuning_BrakingTested.img.gz`
+  - Same procedure as below. **Verified:** `zcat <file> | wc -c` = 31914983424.
+- **SD card image, 2026-12-26:** driving tune (45°/s turns, stop-first reversals, spot turn and back-up from slow, two-stage runaway guard, `1b08711`, all pushed), balance point 21.07°. 5.83 GB, on the user's Ubuntu desktop:
   `/mnt/EAGLEHEAD/acappon/Docs/Hunker_images/OrangePi5/20261226_SlowDrivingWellControlled.img.gz`
   - Same procedure as below. **Verified:** `zcat <file> | wc -c` = 31914983424.
 - **SD card image, 2026-12-23:** IMU on report 0x2A with frozen calibration, balance point 19.95°, stick driving on (30°/s), clean-up (`e0350b5`, all pushed). 5.8 GB, on the user's Ubuntu desktop:
