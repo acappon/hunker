@@ -359,7 +359,13 @@ To check it: `ip -details link show can0 | grep -E "state|bitrate"`. You should 
 - Safety guard: if no `/imu` message has arrived within 100 ms, `BalanceDrive` forces the balance term to 0, so only the joystick drives the wheels. Without this guard, a missing IMU gives tilt = 0 and therefore a constant −0.069 duty as soon as the robot is enabled.
 
 ## Backups
-- **SD card image, 2026-12-26 evening (latest):** speed levels on the D-pad, braking tuned (no rocking, per-level jerk, taper), tilt filter accel gate and bad-sample tolerance, target-based runaway limit, AIRBORNE plan noted (`796ab6d`/`9b5c843`, all pushed), balance point ~20.7°. 5.84 GB, on the user's Ubuntu desktop:
+- **Procedure from 2026-12-27 (user's decision): NO zero-fill by default.** Push to GitHub, then `sync; sudo fstrim -v /`, shut down, image on the desktop as below. **Zero-fill only after a lot of file churn** (many files created/deleted, a big temp file), when old deleted data would bloat the image. If you do zero-fill: push and `sync` first, then `sudo fstrim -v /` after removing the fill file.
+  - **Why:** the 12-27 backup ran at ~5 MB/s (13 GB in 40 min, stopped) after the second zero-fill in two days with no trim in between. Measured on the Pi with O_DIRECT reads: space holding files 50–55 MB/s, zero-filled free space 11.5–13.2 MB/s (it really was all zeros), 16.5–19.1 MB/s after `fstrim`. After the trim the backup was fast again, and the image (6.01 GB) was only slightly bigger than the zero-filled 12-26 one (5.84 GB): the first zero-fill (11-26) saved a lot, repeating it saves little.
+  - Spot-check script (read-only, needs sudo): `freespace_check.py`, reads 4 MB at 10 free-space spots and reports contents and speed (was in the 12-27 session scratchpad; recreate if needed).
+- **SD card image, 2026-12-27 (latest):** run-log accel columns (`accel_norm_mps2`, `accel_gated`, `bad_accel`), Pi on Pacific time, tmux installed (unused) (`57ce079`, all pushed). Made after `fstrim`, no new zero-fill. 6.01 GB, on the user's Ubuntu desktop:
+  `/mnt/EAGLEHEAD/acappon/Docs/Hunker_images/OrangePi5/20261227_LoggingPacificTime.img.gz` (planned name; correct it if the file was named differently)
+  - **Verified:** `zcat <file> | wc -c` = 31914983424.
+- **SD card image, 2026-12-26 evening:** speed levels on the D-pad, braking tuned (no rocking, per-level jerk, taper), tilt filter accel gate and bad-sample tolerance, target-based runaway limit, AIRBORNE plan noted (`796ab6d`/`9b5c843`, all pushed), balance point ~20.7°. 5.84 GB, on the user's Ubuntu desktop:
   `/mnt/EAGLEHEAD/acappon/Docs/Hunker_images/OrangePi5/20261226a_SpeedTuning_BrakingTested.img.gz`
   - Same procedure as below. **Verified:** `zcat <file> | wc -c` = 31914983424.
 - **SD card image, 2026-12-26:** driving tune (45°/s turns, stop-first reversals, spot turn and back-up from slow, two-stage runaway guard, `1b08711`, all pushed), balance point 21.07°. 5.83 GB, on the user's Ubuntu desktop:
